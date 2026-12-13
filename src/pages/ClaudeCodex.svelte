@@ -1,24 +1,17 @@
 <script lang="ts">
   /**
-   * Claude & Codex 专属设置页。
-   *
-   * 这两家各有一个「配置文件里存在、但没有界面入口」的开关，
-   * 都不属于 provider 池本身的增删改，所以单独一页：
+   * 「设置」中的 Claude & Codex 分区。打开时读取配置，修改后直接保存。
    *
    * 1. **Claude Code — 跳过首次引导**
    *    全局开关，写 `~/.claude.json` 的 `hasCompletedOnboarding`。
    *    和用哪个 provider 无关。
    *
    * 2. **Codex — 是否绕过 ChatGPT 后端**
-   *    这是**每个 provider 各自**的设置，写母版里那一条的
-   *    `codex_requires_openai_auth`，再落到 `config.toml` 的
-   *    `[model_providers.custom].requires_openai_auth`。
-   *    Codex 是单槽位，所以只有当前分配给 Codex 的那一条会真正生效。
+   *    直接修改 config.toml 当前生效的 Provider 的 requires_openai_auth。
    *
    * 3. **Codex — 连接参数**
    *    `supports_websockets`（关掉无效重连）和 `model_catalog_url`
-   *    （补回模型目录）。显示值读自 `~/.codex/config.toml`，写入走母版
-   *    同一组字段；没有分配 provider 时整块变灰，因为值无处可落。
+   *    （补回模型目录）。同样直接读写当前生效的 Provider。
    */
   import { onMount } from 'svelte';
   import { RefreshCw, TriangleAlert } from '@lucide/svelte';
@@ -31,7 +24,6 @@
     setCodexRequiresOpenaiAuthDirect,
   } from '../lib/ipc';
   import type { ClaudeOnboardingStatus, CodexConnectionStatus, ProviderView } from '../lib/types';
-  import PageHead from '../lib/components/PageHead.svelte';
   import Button from '../lib/components/Button.svelte';
   import Badge from '../lib/components/Badge.svelte';
   import Switch from '../lib/components/Switch.svelte';
@@ -89,6 +81,7 @@
     },
   ];
 
+  /** 打开分区或刷新时并行读取实际配置与主库分配，结果显示在当前分区。 */
   async function load() {
     loading = true;
     try {
@@ -206,13 +199,9 @@
   onMount(load);
 </script>
 
-<PageHead title="Claude & Codex">
-  这里的开关都直接改写配置文件，显示值以盘上实际配置为准。
-</PageHead>
-
-<div class="mb-4 flex items-center gap-2">
-  <span class="flex-1"></span>
-  <Button variant="ghost" onclick={load} disabled={busy || loading}>
+<div class="mb-3 flex items-center justify-between gap-2">
+  <p class="text-[13px] text-[var(--color-text-muted)]">更改会直接保存到 Claude Code 或 Codex 的本地配置文件。</p>
+  <Button variant="ghost" size="sm" onclick={load} disabled={busy || connSaving || loading}>
     <RefreshCw size={14} />
     刷新
   </Button>

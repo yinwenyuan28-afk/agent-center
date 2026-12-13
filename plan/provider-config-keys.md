@@ -159,7 +159,7 @@ Claude Code 第一次启动会走一遍引导：选主题、登录 Anthropic 账
 
 这个标记**和 provider 无关**，所以它不进 `Provider` 结构，也不参与 `providers sync`。改它用：
 
-- 界面：侧栏的 Claude & Codex 页（勾选框）
+- 在「设置 → Claude & Codex」切换「跳过首次引导」。
 - CLI：`agentcenter claude skip` / `claude restore` / `claude status`
 
 `~/.claude.json` 里有几十个键（`oauthAccount`、`projects`、`mcpServers`、`tipsHistory`…），只增删这一个键，其余一个字节都不碰。
@@ -236,7 +236,7 @@ model_catalog_url = "https://.../models"  # 母版填了才写，不填删键
 | `codex_model_catalog_url = "https://..."` | 写这个地址 | 用这个目录 |
 
 界面上在「启用 provider」的 Codex 卡片里，按钮叫「连接设置」，两个键可以分别设。
-「Claude & Codex」页的 **「修复连接」** 开关则把两件事合成一步：开启时一次写
+「设置 → Claude & Codex」中的 **「修复连接」** 开关会同时写入
 `supports_websockets = false` 和 `model_catalog_url`（目录沿用已有值，没有就按
 `<base_url>/models` 推导），关闭时两个键一起删掉。它**直接写 config.toml**：
 目标表由顶层 `model_provider` 决定（不是写死 `custom`），所以不需要先在
@@ -328,7 +328,7 @@ Codex 没有界面开关，路由到 ChatGPT 后端的行为**完全**由这个�
 
 写 `true` 而盘上没有登录时，Codex 会卡在登录页。所以自动模式的默认值跟着登录态走。
 
-界面上这个开关在侧栏的 **Claude & Codex** 页里。它直接读写 `config.toml`
+这个开关位于「设置 → Claude & Codex」。它直接读写 `config.toml`
 当前生效的表（表名取顶层 `model_provider`，不是写死 `custom`），所以显示值
 和文件一致；「自动」表示删掉这个键，交给 Codex 判断。Provider 页的「后端开关」
 弹窗仍然走母版 + 注入器，是「provider 级设置」，两者不要混用。

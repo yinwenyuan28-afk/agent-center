@@ -277,7 +277,7 @@ agentcenter providers sync
 ### 关掉 WebSocket 重连、补回模型目录
 
 自定义端点常有这两个毛病：Codex 尝试升级 WebSocket 失败后反复重连，回复卡住；
-模型目录拉不到，模型列表是空的。在「Claude & Codex」页的 Codex 区域打开
+模型目录拉不到，模型列表是空的。在「设置 → Claude & Codex」的 Codex 区域打开
 **「修复连接」** 开关，会一次写好这两个键（模型目录沿用已有值，没有就按
 `<base_url>/models` 推导）：
 
@@ -728,7 +728,8 @@ agentcenter/
 │   │   ├── Skills.svelte         中心库、标签与散落 skill 处置对话框
 │   │   ├── Store.svelte          npx skills 更新
 │   │   ├── Providers.svelte      Provider 池（provider 管理 / 启用 provider）
-│   │   ├── ClaudeCodex.svelte    Claude 引导开关 + Codex 后端开关
+│   │   ├── Settings.svelte       设置分区切换与模型参数导入偏好
+│   │   ├── ClaudeCodex.svelte    设置中的 Claude 引导、Codex 后端与连接选项
 │   │   ├── Mcp.svelte            MCP server 池 + 分配
 │   │   ├── Usage.svelte          token 用量：按需开关 + 按天 × 模型
 │   │   └── Git.svelte            版本管理

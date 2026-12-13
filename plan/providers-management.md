@@ -698,24 +698,21 @@ Codex、Gemini CLI、Grok Build 也是单槽位，走**同一段**互斥逻辑
 Claude Code 的四档模型映射仍在**分配页**里改 —— 它是 provider 级配置，
 改哪个 provider 的映射就在那一行点卡片正文。
 
-以下两个设置已经移到侧栏的 **Claude & Codex** 页，因为它们都不是
-provider 池的增删改：
+在侧栏打开「设置」，切换到「Claude & Codex」即可调整以下选项。
+首次打开该分区时读取本地配置，在设置分区之间切换时保留当前状态和操作结果。
 
 | 设置 | 位置 | 性质 |
 | --- | --- | --- |
-| Claude Code 跳过首次引导 | Claude & Codex 页 | 全局，写 `~/.claude.json` |
-| Codex 是否绕过 ChatGPT 后端 | Claude & Codex 页 | 当前分配给 Codex 的那条 provider |
-
-Codex 是单槽位，只有一条 provider 生效，所以它的后端开关放在独立页里
-比藏在分配矩阵的卡片弹窗里更好找。
+| Claude Code 跳过首次引导 | Claude Code 区域 | 全局，写 `~/.claude.json` |
+| Codex 是否绕过 ChatGPT 后端 | Codex 区域 | 写 `~/.codex/config.toml` 中当前生效的 Provider |
+| Codex 修复连接 | Codex 区域的连接参数 | 同时设置 WebSocket 和模型目录 |
 
 ### Claude Code 的首次引导开关
 
 它和 provider 无关 —— 写的是 `~/.claude.json` 的 `hasCompletedOnboarding`，
-描述「这台机器上的 Claude Code 是否已完成引导」。所以在侧栏的
-**Claude & Codex** 页里，不挂在任何 provider 的分配上。
+描述「这台机器上的 Claude Code 是否已完成引导」。
 
-- 界面：侧栏 Claude & Codex 页的勾选框
+- 在「设置 → Claude & Codex」切换「跳过首次引导」。
 - CLI：`agentcenter claude skip` / `restore` / `status`
 
 用第三方中转时，首次启动要求登录 Anthropic 账号是多余的；勾上就直接进主界面。

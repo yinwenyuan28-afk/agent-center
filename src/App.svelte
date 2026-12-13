@@ -9,10 +9,10 @@
   import Skills from './pages/Skills.svelte';
   import Store from './pages/Store.svelte';
   import Providers from './pages/Providers.svelte';
-  import ClaudeCodex from './pages/ClaudeCodex.svelte';
   import Mcp from './pages/Mcp.svelte';
   import Usage from './pages/Usage.svelte';
   import Git from './pages/Git.svelte';
+  import Settings from './pages/Settings.svelte';
   import TitleBar from './lib/components/TitleBar.svelte';
   import { ChevronRight } from '@lucide/svelte';
   import { isNative } from './lib/ipc';
@@ -24,9 +24,9 @@
     | 'store'
     | 'providers'
     | 'providers-enable'
-    | 'claude-codex'
     | 'mcp'
     | 'usage'
+    | 'settings'
     | 'git';
 
   /**
@@ -54,12 +54,11 @@
         { id: 'providers-enable', label: '启用 provider' },
       ],
     },
-    // 这两家有配置文件里有、但工具本身没提供界面的开关
-    { id: 'claude-codex', label: 'Claude & Codex', hint: '专属设置' },
     { id: 'mcp', label: 'MCP', hint: '池 + 分配' },
     // 用量统计：读各 agent 自己写的会话文件，默认不读
     { id: 'usage', label: 'Token 用量', hint: '按需读取' },
     { id: 'git', label: 'Git', hint: '版本管理' },
+    { id: 'settings', label: '设置', hint: '' },
   ];
 
   let current = $state<Page>('mappings');
@@ -97,7 +96,7 @@
   <div class="flex min-h-0 flex-1">
     <!-- 侧栏 -->
     <nav
-      class="flex w-[224px] shrink-0 flex-col gap-1.5 border-r border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-3"
+      class="flex w-[224px] shrink-0 flex-col gap-1.5 overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-3"
     >
       <!-- 标题栏里已经有 agentcenter 了，这里不再重复，
            只在浏览器预览时保留一个标识 -->
@@ -225,12 +224,12 @@
           view="agent"
           onGoProviderPool={() => (current = 'providers')}
         />
-      {:else if current === 'claude-codex'}
-        <ClaudeCodex />
       {:else if current === 'mcp'}
         <Mcp />
       {:else if current === 'usage'}
         <Usage />
+      {:else if current === 'settings'}
+        <Settings />
       {:else}
         <Git />
       {/if}
