@@ -92,22 +92,15 @@ pub struct Skill {
     pub file_count: usize,
     /// 目录字节数
     pub size_bytes: u64,
-/// 归属的 agent 列表。空数组 = 公共 skill，放在中心库。
-/// 直接读中心库目录的 agent 可见；其余 agent 需要在各自目录建链接才能读到
-pub agents: Vec<String>,
-    /// 专用 skill 的本体目录。公共 skill 为空
+    /// 白名单、黑名单和停用互斥，三者均空表示通用。
+    pub agents: Vec<String>,
+    pub exclude: Vec<String>,
+    pub disabled: bool,
     pub store_path: Option<String>,
-/// 专用 skill 在各 agent 目录里链接的健康状态。
-/// 公共 skill 没有按 agent 的链接可查，这里恒为 `ok` —— 它只表示
-/// 「中心库里有这个目录」，不代表每个 agent 都真的能读到
-pub link_state: PrivateLinkState,
+    pub link_state: PrivateLinkState,
 }
 
-/// 专用 skill 的链接健康状态。
-///
-/// 专有性完全靠链接维持：本体在 `~/.agents/skills-mapping-<agent>/`，
-/// agent 目录里的那一份是指向它的链接。链接一断，agent 就悄悄读不到这个 skill，
-/// 而界面上没有任何报错 —— 所以必须显式建模这个状态。
+/// 链接状态同时检查缺少的挂载和需要撤销的挂载。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PrivateLinkState {
@@ -192,18 +185,18 @@ impl OrphanRelation {
 pub enum OrphanAction {
     /// 移入中心库，并在原位置建链接指回来（agent 仍能读到）
     Import,
-    /// 中心库那份留着，把散落副本删掉，原位置改建链接
+    /// 中心库那份留着，备份散落副本，按范围同步链接
     Dedupe,
-    /// 冲突时采用散落这一份：覆盖中心库同名目录，原位置改建链接
+    /// 冲突时采用散落这一份：覆盖中心库同名目录，按范围同步链接
     TakeOrphan,
-    /// 冲突时采用中心库那一份：删掉散落目录，原位置改建链接
+    /// 冲突时采用中心库那一份：将散落目录移至备份，按范围同步
     TakeShared,
-    /// 只删掉散落的那份，不建链接（彻底断开）
+    /// 将散落副本移至备份，不建链接
     Delete,
     /// 坏链接：删掉链接文件本身，不碰任何真实内容
     RemoveLink,
-    /// 标记为当前 agent 专用：移进 `~/.agents/skills-mapping-<agent>`，
-    /// 原位置建链接，并写一条归属记录。不进公共库
+    /// 标记为当前 agent 专用：移入统一原件库，
+    /// 写入白名单，只给当前 agent 建链接
     Privatize,
 }
 
@@ -334,6 +327,8 @@ pub struct SkillMappingView {
     pub skill: String,
     /// 归属 agent 列表
     pub agents: Vec<String>,
+    pub exclude: Vec<String>,
+    pub disabled: bool,
     /// 本体所在目录
     pub store_path: String,
     /// 本体是否存在
@@ -352,7 +347,7 @@ pub struct SkillMappingView {
 pub struct CollectPlan {
     /// 会移入中心库的
     pub to_import: Vec<OrphanSkill>,
-    /// 内容相同、只删副本的
+    /// 内容相同、可备份去重的
     pub to_dedupe: Vec<OrphanSkill>,
     /// 内容冲突、需要人工决定的
     pub conflicts: Vec<OrphanSkill>,

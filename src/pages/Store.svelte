@@ -5,11 +5,11 @@
    * 关键约束（来自对 skills CLI 1.7.6 的实测）：
    * - 它记录的"版本"是内容哈希，不是版本号，所以这里不展示 v1.2.3 这种假象
    * - check 有更新时退出码为 1，靠退出码判断，不解析彩色文本
-   * - update 之后必须重跑同步，因为 CLI 会按自己的目录表写文件，可能覆盖掉链接
+   * - 安装和更新只操作临时副本，后端负责同步原件及链接
    */
   import { onMount } from 'svelte';
   import { RefreshCw } from '@lucide/svelte';
-  import { checkUpdates, listManaged, updateSkills } from '../lib/ipc';
+  import { addSkills, checkUpdates, listManaged, updateSkills } from '../lib/ipc';
   import type { ManagedSkill } from '../lib/types';
   import PageHead from '../lib/components/PageHead.svelte';
   import Button from '../lib/components/Button.svelte';
@@ -22,6 +22,27 @@
   let busy = $state(false);
   let log = $state('');
   let selected = $state<Set<string>>(new Set());
+
+  let source = $state('');
+  let names = $state('');
+
+  /** 安装输入的来源，失败保留输入，成功后刷新第三方清单。 */
+  async function install() {
+    if (!source.trim() || busy) return;
+    busy = true;
+    try {
+      const result = await addSkills(source.trim(), names.split(/[,，]/).map((n) => n.trim()).filter(Boolean));
+      log = result.output;
+      if (result.ok) {
+        source = names = '';
+        await load();
+      }
+    } catch (e) {
+      log = String(e);
+    } finally {
+      busy = false;
+    }
+  }
 
   async function load() {
     loading = true;
@@ -56,7 +77,7 @@
     busy = true;
     try {
       const r = await updateSkills(names);
-      log = `${r.output}\n\n注意：skills CLI 会按它自己的目录表写文件，可能已经覆盖了软链接。\n请回到「AGENTS文档映射」页执行一次同步以恢复链接。`;
+      log = r.output;
 
       // 更新完把列表重新读一遍：lock 文件里的 hash 和 updatedAt 都变了，
       // 不重读的话界面还显示旧的指纹和日期。
@@ -106,12 +127,28 @@
   const updatable = $derived(managed.filter((m) => m.hasUpdate === true).length);
 </script>
 
-<PageHead title="Skills 更新">
+<PageHead title="Skills 安装与更新">
   管理由 <code class="font-[var(--font-mono)] text-[12px]">npx skills</code> 安装的第三方 skill
   <Tip label="「指纹」是什么" class="mt-1">
     这里记录的是来源仓库和内容指纹，不是语义版本号 —— 那套 CLI 本身只按目录树哈希判断有没有变化。
   </Tip>
 </PageHead>
+
+<form class="mb-4 flex flex-wrap items-end gap-2" onsubmit={(e) => { e.preventDefault(); install(); }}>
+  <label class="min-w-0 grow text-xs">仓库或来源地址
+    <input required bind:value={source} disabled={busy} placeholder="组织名/仓库名"
+      class="mt-1 block h-9 w-full rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 text-[13px]" />
+  </label>
+  <label class="min-w-0 grow text-xs">Skill 名称（逗号分隔）
+    <input bind:value={names} disabled={busy} placeholder="留空安装来源中的全部 skill"
+      class="mt-1 block h-9 w-full rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 text-[13px]" />
+  </label>
+  <Button type="submit" variant="primary" disabled={!source.trim() || busy || loading}>
+    {names.trim() ? '安装指定项' : '安装来源中的全部'}
+  </Button>
+  <p class="w-full text-xs text-[var(--color-text-muted)]">新安装的 skill 默认为通用。更新保留原有使用范围，完成后自动同步链接。</p>
+</form>
+{#if log}<div class="mb-4" aria-live="polite"><Log text={log} /></div>{/if}
 
 <div class="mb-4 flex flex-wrap items-center gap-2">
   <Button onclick={check} disabled={busy || loading}>
@@ -142,11 +179,11 @@
   <div
     class="rounded-[var(--radius-lg)] border border-dashed border-[var(--color-border-strong)] py-12 text-center text-[13px] text-[var(--color-text-faint)]"
   >
-    没有受管的第三方 skill。用 <code class="font-[var(--font-mono)]">npx skills add -g &lt;仓库&gt;</code> 安装后会显示在这里。
+    还没有受管的第三方 skill。可以在上方输入仓库名并安装。
   </div>
 {:else}
-  <div class="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)]">
-    <table class="w-full border-collapse text-[13px]">
+  <div class="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--color-border)]">
+    <table class="w-full min-w-[760px] border-collapse text-[13px]">
       <thead>
         <tr
           class="border-b border-[var(--color-border)] text-left text-[11px] uppercase tracking-wider text-[var(--color-text-faint)]"
@@ -194,11 +231,5 @@
         {/each}
       </tbody>
     </table>
-  </div>
-{/if}
-
-{#if log}
-  <div class="mt-4">
-    <Log text={log} />
   </div>
 {/if}

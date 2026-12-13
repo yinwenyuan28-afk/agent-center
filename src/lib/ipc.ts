@@ -153,18 +153,27 @@ export const collectSkills = (apply: boolean) =>
  * 散落清单里逐条点。可能移动或删除磁盘上的目录。
  *
  * 选 `privatize` 时，后端会从路径反推所属 agent，把本体移进
- * `~/.agents/skills-mapping-<agent>/` 并写一条归属记录。
+ * `~/.agents/skills-library/` 并写一条归属记录。
  */
 export const applyOrphanAction = (path: string, action: OrphanAction) =>
   call<OrphanActionResult>('apply_orphan_action', { path, action });
 
-// ---- 专用 skill ----
+/** 返回可配置的 agent 标识，含暂未安装的 agent。 */
+export const skillAgents = () => call<string[]>('skill_agents');
 
-/** 列出全部专用 skill 记录及每条链接的现场状态。纯只读。 */
+/** 保存指定 skill 的使用范围，返回链接处理结果。 */
+export const setSkillScope = (skill: string, scope: string, agents: string[]) =>
+  call<string>('set_skill_scope', { skill, scope, agents });
+
+/** 安装指定来源的第三方 skill，返回命令输出。 */
+export const addSkills = (source: string, skills: string[]) =>
+  call<RunResult>('add_skills', { source, skills });
+
+/** 列出全部原件的链接状态。 */
 export const listSkillMappings = () => call<SkillMappingView[]>('list_skill_mappings');
 
 /**
- * 重建专用 skill 的链接。幂等，已经是对的链接直接跳过。
+ * 迁移原件并同步所有 skill 的链接。幂等，已经是对的链接直接跳过。
  *
  * dryRun 为真时只返回会做什么，不动磁盘。
  */
@@ -174,7 +183,7 @@ export const syncSkillMappings = (dryRun = false) =>
 /**
  * 取消一条专用记录。
  *
- * toShared 为真时本体移回公共库 `~/.agents/skills`，变成所有 agent 都能用；
+ * toShared 为真时恢复通用范围，原件保留在 `~/.agents/skills-library`，变成所有 agent 都能用；
  * 为假时先备份到 `~/.agents/backup/` 再删。两种都会删掉各 agent 目录里的链接。
  */
 export const removeSkillMapping = (skill: string, toShared: boolean) =>

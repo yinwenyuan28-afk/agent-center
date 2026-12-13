@@ -12,7 +12,7 @@
 | --------------- | ----------------------------------------------- |
 | **AGENTS 文档映射** | 一份母版 `~/.agents/AGENTS.md`，链接到各 agent 自己的指令文件位置；可逐条取消与恢复 |
 | **Skills 中心库**  | 收集散落在各 agent 目录的 skill，打标签分类；扫描后逐条决定移入 / 去重 / 采用哪一份 |
-| **Skill 更新**    | 封装 `npx skills`，管理第三方 skill 的版本                 |
+| **Skill 更新**    | 在临时目录运行第三方安装和更新，按使用范围同步链接                 |
 | **Provider**    | 所有 provider 一个池子，每个只留一把 key，逐条选注入到哪些 agent  |
 | **模型元数据**     | 每个 provider 下的模型可填上下文窗口、输入模态、推理档位 |
 | **MCP**         | 所有 MCP server 一个池子，逐条选注入到哪些 agent                |
@@ -69,7 +69,7 @@ Claude 只有 anthropic），避免选了却被静默改写。
 | `~/.pi/agent/AGENTS.md`        | reasoning 写法 |
 | `~/.codex/AGENTS.md`           | **空文件**      |
 
-这些内容互不相同，也没有单一真实来源。skills 也一样：`~/.agents/skills` 下 18 个，另外 `.cursor/skills`、`.config/opencode/skills` 里还有散落的副本。其中一部分只对单个 agent 有意义（如 cursor 的 `issue-scoper`、`utf8-files`），收进公共库会让别的 agent 读到用不上的东西 —— 这类走独立的专用库 + 目录链接，见「Skills 中心库」一节。
+这些内容互不相同，也没有单一真实来源。Skill 的原件统一保存在 `~/.agents/skills-library`。AgentCenter 按每个 skill 的使用范围管理各 agent 的目录链接。
 
 API key 更是如此。实测本机 19 条凭证、16 个不同 key，其中 2 组重复：
 CommandCode 那把同时配在 claude / zcode / pi 三处，MiniMax 那把在 zcode / pi 两处。
@@ -152,7 +152,14 @@ agentcenter doc compose              # 重建所有合成文档（sync 内部也
 agentcenter unmap claude             # 取消某个映射：删链接，并让后续 sync 跳过它
 agentcenter remap claude             # 恢复被取消的映射：立刻重建链接
 
-agentcenter skills list              # 列出中心库 + 专用 skill（agents 非空即专用）
+agentcenter skills list              # 查看原件、范围和链接状态
+agentcenter skills sync --dry-run    # 首次迁移前检查原件和链接变更
+agentcenter skills sync              # 迁移旧目录，按范围同步所有已安装的 agent
+agentcenter skills scope agent-browser exclude --agent codex --agent hermes
+agentcenter skills scope issue-scoper allow --agent cursor
+agentcenter skills scope issue-scoper disabled
+agentcenter skills scope issue-scoper common
+agentcenter skills add vercel-labs/skills --skill find-skills   # 安装指定项，省略 --skill 会安装整个来源
 agentcenter skills scan              # 扫描散落副本
 agentcenter skills collect           # 预览收集计划
 agentcenter skills collect --apply
@@ -161,9 +168,9 @@ agentcenter skills apply --path <路径> --action dedupe   # 逐条处置
 agentcenter skills apply --path <路径> --action privatize  # 标记为当前 agent 专用
 agentcenter skills private list      # 列出专用 skill 及每条链接状态
 agentcenter skills private add issue-scoper --agent cursor  # 标记专用（可传多个 --agent）
-agentcenter skills private sync      # 重建专用 skill 的链接（幂等）
-agentcenter skills private remove issue-scoper --to-shared  # 取消专用，本体移回公共库
-agentcenter skills private remove issue-scoper              # 取消专用，备份后删除
+agentcenter skills private sync      # 兼容入口，等同 skills sync
+agentcenter skills private remove issue-scoper --to-shared  # 改为通用，原件不动
+agentcenter skills private remove issue-scoper              # 撤销链接，原件移至备份
 agentcenter skills tag ui-design --add UI设计
 agentcenter skills check             # 检查第三方更新
 agentcenter skills update            # 更新全部
@@ -218,7 +225,7 @@ agentcenter usage report --days 0    # --days 0 表示全部历史
 agentcenter usage report --refresh   # 丢掉缓存，从头重算全部历史
 
 agentcenter git status
-agentcenter git commit --paths skills/ui-design -m "feat: 更新 ui-design"
+agentcenter git commit --paths skills-library/ui-design -m "feat: 更新 ui-design"
 agentcenter git push
 ```
 
@@ -316,14 +323,18 @@ disabled = false        # true 表示用户取消了这条映射，sync 时跳�
 ui-design       = ["前端", "设计"]
 deepseek-search = ["搜索", "联网"]
 
-# 专用 skill 的归属记录：只给 agents 里列出的那几只读，本体在
-# ~/.agents/skills-mapping-<agents[0]>/<skill>。由
-# `agentcenter skills apply --action privatize` 或
-# `agentcenter skills private add` 写入，一般不需要手改。
+# 每个 skill 最多一条范围记录，无记录时通用。名单中的值为 agent 标识。
 [[skills.mappings]]
-skill  = "issue-scoper"
+skill = "issue-scoper"
 agents = ["cursor"]
-mode   = "auto"
+
+[[skills.mappings]]
+skill = "agent-browser"
+exclude = ["codex", "hermes"]
+
+[[skills.mappings]]
+skill = "context-archive"
+disabled = true
 
 [usage]
 # 纳入 token 用量统计的 agent。默认空 = 一家都不读。
@@ -512,41 +523,37 @@ Windows 上建符号链接需要管理员权限或开发者模式；批量建 ju
 
 | 关系      | 可选动作                          |
 | ------- | ----------------------------- |
-| 中心库没有   | 移入中心库 / 标记为当前 agent 专用 / 删除   |
-| 内容相同    | 删副本改链接 / 删除                   |
-| 同名不同内容  | 采用散落版 / 采用中心库版 / 删除           |
+| 中心库没有   | 移入中心库 / 标记为当前 agent 专用 / 移至备份   |
+| 内容相同    | 去重并按范围挂载 / 移至备份                   |
+| 同名不同内容  | 采用散落版 / 采用中心库版 / 移至备份           |
 | 坏链接     | 删除坏链接                         |
 
-「一键收集」只处理前两类 —— 冲突必须由人决定采用哪一份，工具替用户选风险太大。每个动作执行前弹确认框写清后果，执行时再重新校验一次现场（对话框开着的时候文件完全可能被改过），不信任界面上拿着的旧扫描结果。
+点击「扫描散落 skill」查看清单，弹窗底部的「一键收集可自动处理的」只处理前两类。冲突和坏链接需要逐条处理。执行前会再次检查目录内容。
 
-采用散落版覆盖中心库时，中心库那一份会先复制进 `~/.agents/backup/`。**唯一不进备份的是「删除」** —— 那是用户明确要求的真删除，确认框里写明了。
+采用散落版时，原件旧版会先移到 `~/.agents/backup/`。去重、采用中心库版和「移至备份」同样保留被移走的真实目录。删除坏链接只移除链接本身。
 
-**专有性靠独立存放区 + 目录链接，公共库保持纯净。**
-有些 skill 只对一个 agent 有意义（本机实例：cursor 的 `issue-scoper`、`utf8-files`）。把它们放进 `~/.agents/skills` 会让 19 个 agent 都读到，等于给别的 agent 加噪声。
+### Skills 中心库
 
-所以这两类 skill 分开放：
+首次使用先在 **Skills → 预览同步** 检查变更，再点 **同步原件与链接**。命令行对应 `agentcenter skills sync --dry-run` 和 `agentcenter skills sync`。查看列表、预览都不会迁移原件。
 
-| 类型 | 本体位置 | 谁能读到 |
-| --- | --- | --- |
-| 公共 | `~/.agents/skills/<名字>/` | 所有 agent |
-| 专用 | `~/.agents/skills-mapping-<agent>/<名字>/` | 只有记录里的那几个 agent |
+| 原目录 | 迁移到 `~/.agents/skills-library/<名称>` 后的使用范围 |
+|---|---|
+| `~/.agents/skills` | 沿用已有规则，无记录时通用 |
+| `~/.agents/skills-mapping-<agent>` | 保留原白名单，缺少归属记录时停用 |
+| `~/.agents/skills-backup` | 停用，保留原件 |
+| `~/.agents/backup` | 历史备份，不参与迁移 |
 
-agent 目录里的那一份（如 `~/.cursor/skills/issue-scoper`）是一个指向本体的 junction，所以 agent 读取方式完全不变，而公共库列表里不会出现它。
+点击列表中的使用范围，选择通用、白名单、黑名单或停用，再点 **保存并同步**。白名单只挂载给选中的 agent，黑名单排除选中的 agent。两种名单都要求至少选一个。停用会撤销受管链接，保留原件和标签。原件路径始终不随名单变化。可提前配置尚未安装的 agent，安装后执行一次 `agentcenter skills sync` 即可纳入。
 
-同一份本体可以给多个 agent 用：`agents = ["cursor", "zcode"]` 时两处链接都指向 `skills-mapping-cursor` 那一份，不重复占空间。第一个 agent 决定本体落在哪个专用库目录。
+同步使用每个 agent 注册的实际目录，例如 `~/.codex/skills` 和 `~/.config/opencode/skills`。已正确挂载的链接会跳过。遇到同名原件、外部链接、同名真实目录时会停止并给出路径。先比较内容并移走重复项，再同步。该功能控制 AgentCenter 创建的目录链接，不能限制程序直接访问文件，也不会管理项目内或插件自带的 skill。
 
-归属记录写在 `~/.agents/agentcenter.toml`：
+### 第三方安装与更新
 
-```toml
-[[skills.mappings]]
-skill = "issue-scoper"
-agents = ["cursor"]
-mode  = "auto"
-```
+通过 **Skills 安装与更新** 输入仓库和可选的名称，或使用 `agentcenter skills add <组织/仓库> --skill <名称>`。多个名称可重复传 `--skill`。不指定名称将安装来源中的全部 skill，新增项默认通用。已有同名项请使用 `agentcenter skills update <名称>`。`agentcenter skills check` 只检查更新。
 
-**为什么要记录，而不是靠扫描推断。** 链接断了（本体被删、agent 重装、目录被挪）时，agent 那边表现为「skill 莫名其妙不见了」，界面上也不会报错 —— 那只眼睛在 agent 自己身上。有记录才能逐条检查每个位置、报出「断链 / 缺失」，并一键重建。`skills private sync` 是幂等的：已经是对的链接直接跳过。
+AgentCenter 用 Node.js 运行本机已有的 skills 命令行工具。可用 `AGENTCENTER_SKILLS_CLI` 指定 `dist/cli.mjs` 的绝对路径，否则依次查找全局 npm 包和 npx 缓存。找不到就提示，不自动安装。子进程在 `~/.agents/backup/skills-running` 使用临时用户目录，第三方工具写入的公共目录和 agent 目录都在其中。更新使用现有原件和版本记录的副本。命令成功并通过检查后，AgentCenter 将变更写入原件库及 `~/.agents/.skill-lock.json`，保留旧版备份并按当前规则同步。若链接创建失败，处理路径或权限问题后重跑 `agentcenter skills sync`。
 
-**取消专用有两条路，都会先删链接再动本体。** `--to-shared` 把本体移回公共库，之后所有 agent 都能用；不带这个参数则先复制进 `~/.agents/backup/<时间戳>/` 再删。顺序是先磁盘后配置，和 `unmap` 一致 —— 反过来会出现「记录没了但链接还在」，而且删链接失败时用户还能重试。
+直接执行 `npx skills add -g` 或 `npx skills update -g` 会绕过上述流程。不要把公共目录整体链接到原件库，否则读取公共目录的 agent 会看到停用和受限项。手动安装后先运行 `agentcenter skills sync --dry-run` 检查公共目录和链接。
 
 **git 只给命令，绝不自动提交。**
 `git commit` 逐个 `git add <路径>`，代码里没有 `git add -A`，也会拒绝仓库外的路径。界面上必须勾选路径才能提交。
@@ -585,7 +592,7 @@ CLI 分支单独处理输出：先看 `GetStdHandle(STD_OUTPUT_HANDLE)` 有没�
 
 ## 已知限制
 
-- `npx skills update` 会按它自己的目录表写文件，可能把 junction 换回真实目录。更新完需要再跑一次 `agentcenter sync`。
+- 第三方工具的临时用户目录不会继承个人 Git 配置，私有仓库可能需要额外认证。
 - `skills check` 没有 JSON 输出，靠退出码判断（1 = 有更新），更新日志是彩色英文文本原样透传。
 - 目前只覆盖 Windows。junction 那一级在其它平台不可用，会自动跳过到下一级。
 - **Cursor 的 provider 不进 `providers sync`，改用单独一组命令**。Cursor 支持自带密钥，
@@ -631,7 +638,8 @@ agentcenter/
 │   │   ├── config.rs             agentcenter.toml 读写
 │   │   ├── link.rs               链接引擎（降级链、健康检查、备份）
 │   │   ├── doc.rs                AGENTS.md 母版的读取与写入
-│   │   ├── skills.rs             skill 收集、去重、标签、单条处置、专用库与链接
+│   │   ├── skills.rs             skill 收集、去重、标签、单条处置
+│   │   ├── skill_library.rs      统一原件库、范围规则、迁移与链接
 │   │   ├── skillscli.rs          npx skills 封装（含 ANSI 清理）
 │   │   ├── credentials.rs        API key 只读体检（遍历 agents 聚合）
 │   │   ├── git.rs                git 封装（按路径提交）

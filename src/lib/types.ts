@@ -82,15 +82,17 @@ export interface Skill {
   fileCount: number;
   /** 目录字节数 */
   sizeBytes: number;
-  /** 归属的 agent 列表。空数组 = 公共 skill，所有 agent 都能读 */
+  /** 白名单、黑名单、停用，三者都为空时通用。 */
   agents: string[];
-  /** 专用 skill 的本体目录，如 ~/.agents/skills-mapping-cursor/issue-scoper */
+  exclude: string[];
+  disabled: boolean;
+  /** 实际原件路径，迁移前显示旧目录。 */
   storePath: string | null;
-  /** 专用 skill 的链接健康状态。公共 skill 恒为 'ok' */
+  /** 按当前范围检查所有链接。 */
   linkState: PrivateLinkState;
 }
 
-/** 专用 skill 的链接健康状态。 */
+/** skill 的链接健康状态。 */
 export type PrivateLinkState = 'ok' | 'broken' | 'missing';
 
 /** 专用 skill 在某个 agent 目录里的一处链接现场。 */
@@ -105,14 +107,16 @@ export interface PrivateLinkView {
   state: PrivateLinkState;
   /** 实际链接方式，不是链接时为空 */
   actual: LinkKind | null;
-  /** 补充说明，如 "链接指向 xx，不是专用库那一份" */
+  /** 补充说明，如 "链接指向外部目录" */
   note: string | null;
 }
 
-/** 一条专用 skill 记录的完整视图。 */
+/** 一条 skill 记录的完整视图。 */
 export interface SkillMappingView {
   skill: string;
   agents: string[];
+  exclude: string[];
+  disabled: boolean;
   /** 本体所在目录 */
   storePath: string;
   /** 本体是否存在 */
@@ -152,7 +156,7 @@ export interface OrphanSkill {
  * 每个 relation 可用的动作：
  * - unique        → import（移入中心库）/ privatize（标记为当前 agent 专用）
  *                   / delete（删掉）
- * - identical     → dedupe（用中心库那份，原位置建链接）/ delete
+ * - identical     → dedupe（用中心库那份，按范围同步）/ delete
  * - conflict      → take-orphan（采用散落版）/ take-shared（采用中心库版）/ delete
  * - broken-link   → remove-link
  *
@@ -182,7 +186,7 @@ export interface OrphanActionResult {
 export interface CollectPlan {
   /** 会移入中心库的 */
   toImport: OrphanSkill[];
-  /** 内容相同、只删副本的 */
+  /** 内容相同、可备份去重的 */
   toDedupe: OrphanSkill[];
   /** 内容冲突、需要人工决定的 */
   conflicts: OrphanSkill[];

@@ -6,13 +6,17 @@
    * 一旦目录内被改动，下次 update 就会冲突。
    */
   import { onMount } from 'svelte';
-  import { Search, Plus, X, RefreshCw, FolderInput, Link2, Lock } from '@lucide/svelte';
+  import {
+    Search, Plus, X, RefreshCw, FolderInput, Link2,
+    Globe, CirclePause, UserRoundCheck, UserRoundMinus,
+  } from '@lucide/svelte';
   import {
     applyOrphanAction,
     collectSkills,
     listSkillMappings,
     listSkills,
-    removeSkillMapping,
+    setSkillScope,
+    skillAgents,
     scanOrphans,
     setSkillTags,
     syncSkillMappings,
@@ -32,16 +36,41 @@
 
   let skills = $state<Skill[]>([]);
   let orphans = $state<OrphanSkill[]>([]);
-  /** 专用 skill 记录。和 `skills` 里的专用项是同一批东西的两种视角。 */
-  let privates = $state<SkillMappingView[]>([]);
+  let views = $state<SkillMappingView[]>([]);
+  let agents = $state<string[]>([]);
+  let error = $state('');
   let loading = $state(true);
   let filter = $state('');
   /** 标签筛选。'__untagged__' 是特殊值，表示只看没有标签的。 */
   let activeTag = $state<string | null>(null);
   /** 来源筛选：all 全部 / third 第三方受管 / local 本地自建。 */
   let origin = $state<'all' | 'third' | 'local'>('all');
-  /** 范围筛选：all 全部 / public 公共 / private 专用。 */
-  let scope = $state<'all' | 'public' | 'private'>('all');
+  const ranges = { common: '通用', allow: '白名单', exclude: '黑名单', disabled: '停用' } as const;
+  type Scope = keyof typeof ranges;
+  // 图标和文字同时表达范围，颜色沿用应用的浅色、深色主题。
+  const scopeStyles = {
+    common: { icon: Globe, tone: 'text-[var(--color-ok)] bg-[var(--color-ok-bg)]' },
+    allow: { icon: UserRoundCheck, tone: 'text-[var(--color-info)] bg-[var(--color-info-bg)]' },
+    exclude: { icon: UserRoundMinus, tone: 'text-[var(--color-warn)] bg-[var(--color-warn-bg)]' },
+    disabled: { icon: CirclePause, tone: 'text-[var(--color-text-muted)] bg-[var(--color-bg-muted)]' },
+  } as const;
+  /** 范围筛选：all 全部 / enabled 非停用（只看未停用的）/ 通用、白名单、黑名单、停用四种具体范围。 */
+  let scope = $state<'all' | 'enabled' | Scope>('all');
+  let selected = $state<Skill | null>(null);
+  let pending = $state<Scope>('common');
+  let ids = $state<string[]>([]);
+  let dialog: HTMLDialogElement;
+  let preview = $state<string[]>([]);
+  let saving = $state(false);
+  let saveError = $state('');
+  const needsList = $derived(pending === 'allow' || pending === 'exclude');
+  const choices = Object.keys(ranges) as Scope[];
+
+  /** 由互斥配置推导范围，筛选、列表、编辑使用相同的判断。 */
+  function range(s: Skill): Scope {
+    return s.disabled ? 'disabled' : s.agents.length ? 'allow' : s.exclude.length ? 'exclude' : 'common';
+  }
+
   let log = $state('');
   let editing = $state<string | null>(null);
   let draftTag = $state('');
@@ -56,11 +85,7 @@
   /** 一键处理（按关系套固定策略）是否在执行。 */
   let collecting = $state(false);
 
-  // ---- 专用 skill 管理 ----
-  /** 正在同步链接。 */
   let syncing = $state(false);
-  /** 正在取消的那一条。 */
-  let removing = $state<string | null>(null);
 
   /** 未分类的哨兵值。用不可能出现在真实标签里的字符串，避免与用户标签撞名。 */
   const UNTAGGED = '__untagged__';
@@ -77,15 +102,12 @@
   /** 没有任何标签的 skill 数量，用于决定「未分类」筛选项是否显示。 */
   const untaggedCount = $derived(skills.filter((s) => s.tags.length === 0).length);
 
-  /** 专用 skill 数量，用于决定「专用」筛选项是否显示。 */
-  const privateCount = $derived(skills.filter((s) => s.agents.length > 0).length);
-
   const shown = $derived.by(() => {
     const q = filter.trim().toLowerCase();
     return skills.filter((s) => {
-      // 范围筛选
-      if (scope === 'public' && s.agents.length > 0) return false;
-      if (scope === 'private' && s.agents.length === 0) return false;
+      // 非停用：只排除已停用的，其余筛选（标签、来源、关键词）照常叠加
+      if (scope === 'enabled' && s.disabled) return false;
+      if (scope !== 'all' && scope !== 'enabled' && range(s) !== scope) return false;
       // 来源筛选
       if (origin === 'third' && !s.managed) return false;
       if (origin === 'local' && s.managed) return false;
@@ -106,9 +128,11 @@
     try {
       skills = await listSkills();
       orphans = await scanOrphans();
-      privates = await listSkillMappings();
+      views = await listSkillMappings();
+      agents = await skillAgents();
+      error = "";
     } catch (e) {
-      log = `读取失败：${e instanceof Error ? e.message : String(e)}`;
+      error = `读取失败：${e instanceof Error ? e.message : String(e)}`;
     } finally {
       loading = false;
     }
@@ -151,20 +175,6 @@
     }
   }
 
-  async function runCollect(apply: boolean) {
-    try {
-      await collectSkills(apply);
-      if (apply) {
-        log = '收集完成';
-        await load();
-        // 处理完就重扫，对话框里的清单立刻反映现状
-        if (showOrphans) await rescanOrphans();
-      }
-    } catch (e) {
-      log = `收集失败：${e instanceof Error ? e.message : String(e)}`;
-    }
-  }
-
   /**
    * 一键收集：按关系套固定策略批量处理。
    *
@@ -179,17 +189,21 @@
     const ok = confirm(
       `按关系批量处理散落 skill？\n\n` +
         `· 移入中心库：${importable} 个（中心库没有的自建 skill）\n` +
-        `· 删副本改链接：${dedupable} 个（内容与中心库相同）\n` +
+        `· 备份副本并同步：${dedupable} 个（内容与中心库相同）\n` +
         (skipped > 0 ? `· 不动：${skipped} 个（冲突或坏链接，需要你逐条决定）\n` : '') +
-        `\n要逐条决定请点「扫描散落 skill」。`,
+        `\n取消后可在当前列表逐条处理。`,
     );
     if (!ok) return;
 
     collecting = true;
     try {
-      await runCollect(true);
-      if (showOrphans) await rescanOrphans();
+      await collectSkills(true);
+      log = '收集完成';
+    } catch (e) {
+      log = `收集失败：${e instanceof Error ? e.message : String(e)}`;
     } finally {
+      // 批量操作只从扫描弹窗发起。load 已重扫磁盘，部分成功时也要刷新列表。
+      await load();
       collecting = false;
     }
   }
@@ -228,7 +242,7 @@
         orphans = orphans.filter((x) => x.path !== o.path);
         // 移入中心库 / 标记专用都会让中心库和专用记录多一条，两张表都要刷新
         skills = await listSkills();
-        if (action === 'privatize') privates = await listSkillMappings();
+        views = await listSkillMappings();
       }
     } catch (e) {
       orphanResults = [
@@ -276,24 +290,24 @@
           {
             action: 'import',
             label: '移入中心库',
-            hint: '搬进 ~/.agents/skills；原位置建链接。直接读中心库的 agent 可见，其他 agent 需再建链接',
+            hint: '移入统一原件库，默认挂载给所有已安装的受管 agent',
             variant: 'primary',
           },
-          // 只有知道属于哪个 agent 才能标记专用 —— 专用库按 agent 分目录
+          // 只有知道属于哪个 agent 才能标记专用 —— 需要确定白名单
           ...(o.agent
             ? [
                 {
                   action: 'privatize' as OrphanAction,
                   label: `标记为 ${o.agent} 专用`,
-                  hint: `搬进 ~/.agents/skills-mapping-${o.agent}，不进公共库，只有 ${o.agent} 能读到；原位置建链接`,
+                  hint: '移入统一原件库，仅挂载给当前 agent',
                   variant: 'outline' as const,
                 },
               ]
             : []),
           {
             action: 'delete',
-            label: '删除',
-            hint: '直接删掉这份散落副本，不建链接',
+            label: '移至备份',
+            hint: '移动到备份，不建链接',
             variant: 'danger',
           },
         ];
@@ -301,14 +315,14 @@
         return [
           {
             action: 'dedupe',
-            label: '删副本改链接',
-            hint: '中心库那份内容相同，删掉这份，原位置建链接指向中心库',
+            label: '备份副本并同步',
+            hint: '中心库那份内容相同，备份这份，按使用范围同步链接指向中心库',
             variant: 'primary',
           },
           {
             action: 'delete',
-            label: '删除',
-            hint: '删掉这份，不留链接',
+            label: '移至备份',
+            hint: '移动到备份，不建链接',
             variant: 'danger',
           },
         ];
@@ -317,19 +331,19 @@
           {
             action: 'take-orphan',
             label: '采用散落版',
-            hint: '用这一份覆盖中心库（旧版会先备份），原位置建链接',
+            hint: '用这一份覆盖中心库（旧版会先备份），按使用范围同步链接',
             variant: 'primary',
           },
           {
             action: 'take-shared',
             label: '采用中心库版',
-            hint: '保留中心库那份，删掉这份，原位置建链接',
+            hint: '保留中心库那份，备份这份，按使用范围同步链接',
             variant: 'outline',
           },
           {
             action: 'delete',
-            label: '删除',
-            hint: '两份都留着，只删这一份散落副本',
+            label: '移至备份',
+            hint: '移动到备份，不建链接',
             variant: 'danger',
           },
         ];
@@ -350,61 +364,60 @@
     const where = `${o.location} 下的 ${o.name}`;
     switch (action) {
       case 'import':
-        return `把 ${where} 移入中心库？\n\n原位置会建一个指向中心库的链接，${o.location.split('/')[1] ?? '该 agent'} 仍然能读到这个 skill。其它 agent 要读到，还需要在各自目录里建链接。`;
+        return `将 ${where} 收入原件库，并按通用范围挂载到所有已安装的受管 agent？`;
       case 'privatize':
-        return (
-          `把 ${where} 标记为 ${o.agent} 专用？\n\n` +
-          `· 本体移到 ~/.agents/skills-mapping-${o.agent}/${o.name}\n` +
-          `· 不进公共库，别的 agent 看不到它\n` +
-          `· 原位置建链接，${o.agent} 照常能读\n` +
-          `· 会记一条归属记录，以后可以「修复链接」或取消`
-        );
+        return `将 ${where} 收入原件库并仅挂载给 ${o.agent}？`;
       case 'dedupe':
-        return `删掉 ${where} 这份副本，改建成指向中心库的链接？\n\n内容与中心库完全相同，不会丢东西。`;
-      case 'take-orphan':
-        return `用 ${where} 覆盖中心库的同名 skill？\n\n中心库那一份会先备份到 ~/.agents/backup/，原位置建链接。`;
       case 'take-shared':
-        return `保留中心库那份，删掉 ${where} 并改建链接？\n\n这一份的本地改动会丢失。`;
+        return `将 ${where} 移至备份，采用原件库版本并按使用范围同步？`;
+      case 'take-orphan':
+        return `采用 ${where} 并按使用范围同步？原件库旧版会先移至备份。`;
       case 'delete':
-        return `确定删除 ${where}？\n\n这是真删除，不进备份目录。`;
+        return `将 ${where} 移至备份，不建链接？`;
       default:
         return `删除 ${where} 这个坏链接？\n\n只删链接文件本身，不碰任何真实内容。`;
     }
   }
 
-  /** 重建全部专用 skill 的链接。幂等：正常的不动。 */
-  async function runSyncPrivates() {
-    syncing = true;
+  /** 打开指定 skill 的草稿，取消时不修改磁盘和列表。 */
+  function editScope(s: Skill) {
+    preview = [];
+    selected = s;
+    pending = range(s);
+    ids = [...s.agents, ...s.exclude];
+    saveError = '';
+    dialog.showModal();
+  }
+
+  /** 提交范围并刷新链接详情，失败保留草稿。 */
+  async function saveScope() {
+    if (!selected || saving) return;
+    saving = true;
     try {
-      const lines = await syncSkillMappings(false);
-      log = lines.join('\n');
+      log = await setSkillScope(selected.name, pending, needsList ? [...ids] : []);
+      dialog.close();
       await load();
     } catch (e) {
-      log = `修复链接失败：${e instanceof Error ? e.message : String(e)}`;
+      saveError = String(e);
     } finally {
-      syncing = false;
+      saving = false;
     }
   }
 
-  /** 取消一条专用记录。toShared 决定本体是回公共库还是备份后删掉。 */
-  async function cancelPrivate(m: SkillMappingView, toShared: boolean) {
-    const where = `${m.skill}（${m.agents.join('、')} 专用）`;
-    const ok = confirm(
-      toShared
-        ? `取消 ${where} 的专用？\n\n· 各 agent 目录里的链接会删掉\n· 本体移进公共库 ~/.agents/skills；直接读中心库的 agent 可见，其他 agent 需再建链接`
-        : `取消 ${where} 的专用？\n\n· 各 agent 目录里的链接会删掉\n· 本体先复制到 ~/.agents/backup/，然后删除\n· 这个删除不进 git，删了要从备份里找回来`,
-    );
-    if (!ok) return;
-
-    removing = m.skill;
+  /** 首次点击显示完整预览，只有明确执行才迁移旧目录并增删链接。 */
+  async function synchronize(dryRun: boolean) {
+    syncing = true;
     try {
-      const r = await removeSkillMapping(m.skill, toShared);
-      log = r.output;
-      await load();
+      const lines = await syncSkillMappings(dryRun);
+      preview = dryRun && lines[0] !== '无需变更' ? lines : [];
+      log = preview.length ? '' : lines.join('\n');
+      if (!dryRun) await load();
     } catch (e) {
-      log = `取消失败：${e instanceof Error ? e.message : String(e)}`;
+      log = String(e);
+      preview = [];
+      if (!dryRun) await load();
     } finally {
-      removing = null;
+      syncing = false;
     }
   }
 
@@ -415,7 +428,7 @@
   onMount(load);
 </script>
 
-<PageHead title="Skills" />
+<PageHead title="Skills">原件保存在 ~/.agents/skills-library。点击「范围」列可指定使用它的 agent。</PageHead>
 
 <div class="mb-3 flex flex-wrap items-center gap-2">
   <div class="relative">
@@ -430,23 +443,32 @@
     />
   </div>
   <span class="flex-1"></span>
-  {#if orphans.length > 0}
-    <button
-      class="text-xs text-[var(--color-warn)] underline-offset-2 hover:underline"
-      onclick={openOrphansDialog}
-      disabled={loading}
-    >
-      {orphans.length} 个散落副本，点此处置
-    </button>
-  {/if}
-  <Button onclick={openOrphansDialog} disabled={loading}>
+  <Button onclick={() => synchronize(true)} disabled={loading || syncing}>
+    <Link2 size={14} />{syncing ? '处理中…' : '预览同步'}
+  </Button>
+  <Button onclick={openOrphansDialog} disabled={loading || syncing || collecting}>
     <FolderInput size={14} />
     扫描散落 skill
-  </Button>
-  <Button variant="primary" onclick={collectAll} disabled={loading || collecting}>
-    {collecting ? '处理中…' : '一键收集到中心库'}
+    {#if orphans.length > 0}
+      <Badge tone="warn" title="已发现的散落副本">{orphans.length}</Badge>
+    {/if}
   </Button>
 </div>
+
+{#if preview.length}
+  <div class="mb-4 rounded-[var(--radius-md)] border border-[var(--color-border)] p-3">
+    <p class="mb-2 text-sm">将执行 {preview.length} 项变更。旧收藏会保持停用，旧专用项保留白名单。</p>
+    <Log text={preview.join('\n')} />
+    <div class="mt-2 flex justify-end gap-2">
+      <Button disabled={syncing} onclick={() => preview = []}>取消</Button>
+      <Button variant="primary" disabled={syncing} onclick={() => synchronize(false)}>同步原件与链接</Button>
+    </div>
+  </div>
+{/if}
+{#if log}<div class="mb-3" aria-live="polite"><Log text={log} /></div>{/if}
+{#if error}
+  <div role="alert" class="mb-3 text-sm text-[var(--color-danger)]">{error} <Button onclick={load}>重试</Button></div>
+{/if}
 
 {#if allTags.length > 0 || untaggedCount > 0}
   <div class="mb-2 flex flex-wrap gap-1.5">
@@ -490,10 +512,10 @@
   </div>
 {/if}
 
-<!-- 范围筛选：公共（放在中心库；支持共享目录的 agent 直接读）/ 专用（只有指定的那几只能读） -->
 <div class="mb-2 flex flex-wrap items-center gap-1.5">
   <span class="mr-1 text-[11px] text-[var(--color-text-faint)]">范围</span>
-  {#each [['all', '全部'], ['public', '公共'], ['private', `专用 ${privateCount}`]] as const as [val, label] (val)}
+  {#each (['all', 'enabled', ...choices] as const) as val (val)}
+    {@const label = val === 'all' ? '全部' : val === 'enabled' ? '非停用 ' + skills.filter((s) => !s.disabled).length : ranges[val] + ' ' + skills.filter((s) => range(s) === val).length}
     <button
       class={cn(
         'rounded-full px-2.5 py-0.5 text-[11px] transition-colors',
@@ -535,18 +557,18 @@
     {/each}
   </div>
 {:else}
-  <div class="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)]">
+  <div class="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--color-border)]">
     <!-- table-fixed + 列宽：不加这个的话，长描述会把整张表撑宽，
          再配合 line-clamp 才能真正把行高压住 -->
-    <table class="w-full table-fixed border-collapse text-[13px]">
+    <table class="w-full min-w-[900px] table-fixed border-collapse text-[13px]">
       <thead>
         <tr
           class="border-b border-[var(--color-border)] text-left text-[11px] uppercase tracking-wider text-[var(--color-text-faint)]"
         >
           <th class="w-[17%] px-4 py-2.5 font-medium">名称</th>
-          <th class="w-[9%] px-4 py-2.5 font-medium">范围</th>
-          <th class="w-[27%] px-4 py-2.5 font-medium">说明</th>
-          <th class="w-[20%] px-4 py-2.5 font-medium">标签</th>
+          <th class="w-[166px] px-4 py-2.5 font-medium">范围</th>
+          <th class="w-[23%] px-4 py-2.5 font-medium">说明</th>
+          <th class="px-4 py-2.5 font-medium">标签</th>
           <th class="w-[13%] px-4 py-2.5 font-medium">来源</th>
           <th class="w-[6%] px-4 py-2.5 text-right font-medium">文件</th>
           <!-- 大小列要给足宽度。"62.2 KB" 在 5% 宽度下会被折成两行，
@@ -556,29 +578,42 @@
       </thead>
       <tbody>
         {#each shown as s (s.name)}
+          {@const kind = range(s)}
+          {@const { icon: ScopeIcon, tone } = scopeStyles[kind]}
+          {@const members = kind === 'allow' ? s.agents : s.exclude}
+          {@const summary = [ranges[kind], ...members].join(' · ')}
           <tr class="border-b border-[var(--color-border)] last:border-0 hover:bg-[var(--color-bg-subtle)]">
-            <td class="whitespace-nowrap px-4 py-2.5">
+            <td class="break-all px-4 py-2.5">
               <span class="font-[var(--font-mono)] text-[12px]">{s.name}</span>
               {#if s.managed}
                 <Badge tone="info" class="ml-1.5">受管</Badge>
               {/if}
             </td>
-            <td class="px-4 py-2.5">
-              {#if s.agents.length > 0}
-                <span
-                  class="inline-flex items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--color-warn-bg)] px-1.5 py-0.5 text-[11px] text-[var(--color-warn)]"
-                  title={s.storePath ? `本体在 ${s.storePath}` : '专用 skill'}
-                >
-                  <Lock size={10} />
-                  {s.agents.join(',')}
+            <td class="py-2.5 pr-2 pl-4">
+              <button
+                class="group flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] text-xs disabled:cursor-wait"
+                onclick={() => editScope(s)}
+                disabled={syncing}
+                aria-haspopup="dialog"
+                aria-label={`修改 ${s.name} 的使用范围，当前为${summary}`}
+                title={`${summary}，点击修改使用范围`}
+              >
+                <span class={cn(
+                  'inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--radius-sm)] px-2 font-medium transition-shadow group-hover:ring-1 group-hover:ring-current/40',
+                  tone,
+                )}>
+                  <ScopeIcon size={13} aria-hidden="true" />
+                  {ranges[kind]}
                 </span>
-                {#if s.linkState !== 'ok'}
-                  <Badge tone="danger" class="ml-1">
-                    {s.linkState === 'broken' ? '断链' : '缺失'}
-                  </Badge>
+                {#if members.length}
+                  <span class="truncate text-[var(--color-text-muted)] group-hover:text-[var(--color-text)]">{members[0]}</span>
+                  {#if members.length > 1}
+                    <span class="shrink-0 text-[11px] text-[var(--color-text-muted)]">+{members.length - 1}</span>
+                  {/if}
                 {/if}
-              {:else}
-                <span class="text-[11px] text-[var(--color-text-faint)]">公共</span>
+              </button>
+              {#if s.linkState !== 'ok'}
+                <span class="block text-[11px] text-[var(--color-warn)]">待同步</span>
               {/if}
             </td>
             <td class="px-4 py-2.5 text-[var(--color-text-muted)]">
@@ -648,89 +683,49 @@
     </table>
   </div>
 
-  {#if shown.length === 0}
+  {#if !error && shown.length === 0}
     <div class="py-12 text-center text-[13px] text-[var(--color-text-faint)]">没有匹配的 skill。</div>
   {/if}
 {/if}
 
-<!-- 专用 skill 管理：本体在 ~/.agents/skills-mapping-<agent>，agent 目录里靠链接读回来。
-     链接一断 agent 就悄悄读不到，所以这块的重点是状态可见 + 一键重建。 -->
-{#if privates.length > 0}
-  <div class="mt-6">
-    <div class="mb-2 flex flex-wrap items-center gap-2">
-      <h2 class="text-[13px] font-semibold text-[var(--color-text)]">专用 skill</h2>
-      <span class="text-[11px] text-[var(--color-text-faint)]">
-        只给指定 agent 用，不进公共库；agent 目录里是链接
-      </span>
-      <span class="flex-1"></span>
-      <Button size="sm" variant="ghost" onclick={runSyncPrivates} disabled={syncing}>
-        <Link2 size={13} />
-        {syncing ? '修复中…' : '修复链接'}
+<dialog bind:this={dialog} oncancel={(e) => { if (saving) e.preventDefault(); }}
+  class="m-auto max-h-[85vh] w-[min(520px,92vw)] rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-bg)] p-5 text-sm text-[var(--color-text)] backdrop:bg-black/40">
+  {#if selected}
+    {@const view = views.find((m) => m.skill === selected?.name)}
+    <h2 class="break-all text-base font-semibold">{selected.name} · 使用范围</h2>
+    <p class="mt-1 break-all text-xs text-[var(--color-text-muted)]">{selected.storePath}</p>
+    <fieldset disabled={saving} class="my-4 flex flex-wrap gap-3">
+      {#each choices as key}
+        <label><input type="radio" value={key} bind:group={pending} onchange={() => ids = []} /> {ranges[key]}</label>
+      {/each}
+    </fieldset>
+    {#if needsList}
+      <p>{pending === 'allow' ? '仅挂载到选中的 agent' : '排除选中的 agent'}（已选 {ids.length}）</p>
+      <div class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {#each agents as id}
+          <label><input type="checkbox" value={id} bind:group={ids} disabled={saving} /> {id}</label>
+        {/each}
+      </div>
+    {:else}
+      <p>{pending === 'common' ? '同步到所有已安装的受管 agent。' : '保留原件，撤销所有受管链接。'}</p>
+    {/if}
+    {#if view?.links.length}
+      <details class="mt-4 text-xs text-[var(--color-text-muted)]">
+        <summary class="cursor-pointer">当前链接（{view.links.length}）</summary>
+        {#each view.links as l}
+          <p class="mt-1 break-all">{l.path} · {l.note ?? l.actual ?? l.state}</p>
+        {/each}
+      </details>
+    {/if}
+    {#if saveError}<p role="alert" class="mt-3 text-[var(--color-danger)]">{saveError}</p>{/if}
+    <div class="mt-5 flex justify-end gap-2">
+      <Button disabled={saving} onclick={() => dialog.close()}>取消</Button>
+      <Button variant="primary" disabled={saving || (needsList && !ids.length)} onclick={saveScope}>
+        {saving ? '保存中…' : '保存并同步'}
       </Button>
     </div>
-
-    <div class="flex flex-col gap-2">
-      {#each privates as m (m.skill)}
-        {@const stateBadge =
-          m.state === 'ok'
-            ? { text: '正常', tone: 'ok' as const }
-            : m.state === 'broken'
-              ? { text: '断链', tone: 'danger' as const }
-              : { text: '缺失', tone: 'warn' as const }}
-        <div class="rounded-[var(--radius-md)] border border-[var(--color-border)] p-3">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-[var(--font-mono)] text-[13px] text-[var(--color-text)]">{m.skill}</span>
-            <Badge tone="plain">{m.agents.join(', ')}</Badge>
-            <Badge tone={stateBadge.tone}>{stateBadge.text}</Badge>
-            {#if !m.storeExists}
-              <span class="text-[11px] text-[var(--color-danger)]">本体目录不存在</span>
-            {/if}
-            <span class="flex-1"></span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={removing !== null}
-              onclick={() => cancelPrivate(m, true)}
-              title="删掉各 agent 的链接，本体移进公共库；直接读中心库的 agent 可见，其他 agent 需再建链接"
-            >
-              {removing === m.skill ? '处理中…' : '移入公共库'}
-            </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              disabled={removing !== null}
-              onclick={() => cancelPrivate(m, false)}
-              title="删掉各 agent 的链接，本体先备份到 ~/.agents/backup/ 再删除"
-            >
-              取消并删除
-            </Button>
-          </div>
-
-          <div
-            class="mt-1 flex flex-col gap-0.5 font-[var(--font-mono)] text-[11px] text-[var(--color-text-muted)]"
-          >
-            <span title={m.storePath}>本体：{m.storePath}</span>
-            {#each m.links as l (l.agent)}
-              <span
-                class={cn(
-                  l.state === 'ok' ? 'text-[var(--color-text-faint)]' : 'text-[var(--color-danger)]',
-                )}
-                title={l.note ?? ''}
-              >
-                {l.label}：{l.path}
-                {#if l.state !== 'ok'}
-                  <span class="ml-1">— {l.note ?? l.state}</span>
-                {:else if l.actual}
-                  <span class="ml-1 opacity-60">({l.actual})</span>
-                {/if}
-              </span>
-            {/each}
-          </div>
-        </div>
-      {/each}
-    </div>
-  </div>
-{/if}
+  {/if}
+</dialog>
 
 {#if showOrphans}
   <div
@@ -757,10 +752,7 @@
             </h2>
             <p class="mt-1 text-[12px] text-[var(--color-text-muted)]">
               下面这些 skill 躺在各个 agent 自己的目录里。
-              通用的收进中心库 <code class="font-[var(--font-mono)]">~/.agents/skills</code>，
-              只给某一个 agent 用的标成「专用」，它会搬进
-              <code class="font-[var(--font-mono)]">~/.agents/skills-mapping-&lt;agent&gt;</code> 而不进公共库。
-              逐条选怎么处理；每个动作都会先问一次再动磁盘。
+              原件统一移入 ~/.agents/skills-library，通用项按默认规则挂载，专用项只挂载给指定 agent。
             </p>
           </div>
           <Button
@@ -872,11 +864,5 @@
         </Button>
       </div>
     </div>
-  </div>
-{/if}
-
-{#if log}
-  <div class="mt-4">
-    <Log text={log} />
   </div>
 {/if}

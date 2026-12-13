@@ -257,8 +257,7 @@ pub fn compose_agent_docs(dry_run: bool) -> Result<RunResult, String> {
 
 /// 列出中心库里的所有 skill。
 ///
-/// 公共 skill 和专用 skill 一起返回：`agents` 为空表示公共，
-/// 非空表示只给那几个 agent 用。分开查询会让界面要在两处拼一张表。
+/// 统一返回四种使用范围和每条原件的链接状态。
 #[tauri::command]
 pub fn list_skills() -> Result<Vec<Skill>, String> {
     let cfg = Config::load().map_err(|e| e.to_string())?;
@@ -314,34 +313,62 @@ pub fn collect_skills(apply: bool) -> Result<CollectPlan, String> {
     Ok(plan)
 }
 
-/// 列出全部专用 skill 记录及其链接现场状态。
-///
-/// 纯只读。界面用它渲染专用 skill 管理区，CLI 的
-/// `skills private list --json` 也用它。
+/// 返回注册表中所有可配置的 agent，尚未安装的可提前设置规则。
+#[tauri::command]
+pub fn skill_agents() -> Vec<String> {
+    crate::agents::ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 按名称保存使用范围和名单，返回同步结果。
+#[tauri::command]
+pub async fn set_skill_scope(
+    skill: String,
+    scope: String,
+    agents: Vec<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::skill_library::set_scope(&skill, &scope, agents)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// 在独立线程下载指定来源，避免阻塞界面。
+#[tauri::command]
+pub async fn add_skills(source: String, skills: Vec<String>) -> Result<RunResult, String> {
+    tauri::async_runtime::spawn_blocking(move || skillscli::add(&source, &skills))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 读取所有规则的实际链接状态，供详情显示。
 #[tauri::command]
 pub fn list_skill_mappings() -> Result<Vec<SkillMappingView>, String> {
     let cfg = Config::load().map_err(|e| e.to_string())?;
-    Ok(cfg
-        .skills
-        .mappings
-        .iter()
-        .map(skills::inspect_private)
+    let items = crate::skill_library::catalog(&cfg.skills).map_err(|e| e.to_string())?;
+    Ok(items
+        .values()
+        .map(|(_, rule)| crate::skill_library::inspect(rule))
         .collect())
 }
 
-/// 重建专用 skill 的链接。`dry_run` 为真时只报告会做什么。
+/// 按 dry_run 预览或执行原件迁移和链接同步，目录连接可能需要启动多个子进程。
 #[tauri::command]
-pub fn sync_skill_mappings(dry_run: bool) -> Result<Vec<String>, String> {
-    skills::sync_private_links(dry_run).map_err(|e| e.to_string())
+pub async fn sync_skill_mappings(dry_run: bool) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::skill_library::sync(dry_run))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
 }
 
-/// 取消一条专用记录。
-///
-/// `to_shared` 为真时本体移回公共库；为假时先备份到
-/// `~/.agents/backup/` 再删。两种都会删掉各 agent 目录里的链接。
+/// 兼容旧接口，取消白名单或备份原件。
 #[tauri::command]
 pub fn remove_skill_mapping(skill: String, to_shared: bool) -> Result<RunResult, String> {
-    skills::remove_private(&skill, to_shared)
+    crate::skill_library::remove_private(&skill, to_shared)
         .map(RunResult::success)
         .map_err(|e| e.to_string())
 }

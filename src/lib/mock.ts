@@ -131,10 +131,11 @@ const mappings: Mapping[] = mappingsRaw.map((m) => ({ ...m, disabled: false }));
  * 18 个公共 skill 的真实清单。managed 与 source 来自 .skill-lock.json。
  * 末尾两个是专用 skill 的样例，和本机 `~/.cursor/skills` 里那两套对应。
  */
-const pub = (s: Omit<Skill, 'agents' | 'storePath' | 'linkState'>): Skill => ({
+const pub = (s: Omit<Skill, 'exclude' | 'disabled' | 'agents' | 'storePath' | 'linkState'>): Skill => ({
   ...s,
   agents: [],
-  storePath: null,
+  exclude: [], disabled: false,
+  storePath: `~/.agents/skills-library/${s.name}`,
   linkState: 'ok',
 });
 
@@ -157,7 +158,7 @@ const skills: Skill[] = [
   pub({ name: 'project-docs-architecture', description: '编写系统架构与组件文档', tags: ['文档'], managed: false, source: null, hash: 'd5e6f7a8', fileCount: 5, sizeBytes: 15200 }),
   pub({ name: 'project-docs-readme', description: '编写项目 README', tags: ['文档'], managed: false, source: null, hash: 'e6f7a8b9', fileCount: 4, sizeBytes: 11800 }),
   pub({ name: 'ui-design', description: '界面偏好：文案、层级、主题与本地化', tags: ['UI设计'], managed: false, source: null, hash: 'f7a8b9c0', fileCount: 7, sizeBytes: 22600 }),
-  // 专用 skill：本体在 skills-mapping-cursor，只有 cursor 能读
+  // 专用 skill：本体在 skills-library，只有 cursor 能读
   {
     name: 'issue-scoper',
     description: '问题定位与需求澄清工作流。用户提出功能或 bug 但没指明代码位置时派出 subagent 定位',
@@ -167,8 +168,8 @@ const skills: Skill[] = [
     hash: '1a2b3c4d',
     fileCount: 5,
     sizeBytes: 16400,
-    agents: ['cursor'],
-    storePath: '~/.agents/skills-mapping-cursor/issue-scoper',
+    agents: ['cursor'], exclude: [], disabled: false,
+    storePath: '~/.agents/skills-library/issue-scoper',
     linkState: 'ok',
   },
   {
@@ -180,8 +181,8 @@ const skills: Skill[] = [
     hash: '2b3c4d5e',
     fileCount: 4,
     sizeBytes: 12800,
-    agents: ['cursor'],
-    storePath: '~/.agents/skills-mapping-cursor/utf8-files',
+    agents: ['cursor'], exclude: [], disabled: false,
+    storePath: '~/.agents/skills-library/utf8-files',
     linkState: 'ok',
   },
 ];
@@ -203,8 +204,8 @@ const orphans: OrphanSkill[] = [
 const skillMappings: SkillMappingView[] = [
   {
     skill: 'issue-scoper',
-    agents: ['cursor'],
-    storePath: '~/.agents/skills-mapping-cursor/issue-scoper',
+    agents: ['cursor'], exclude: [], disabled: false,
+    storePath: '~/.agents/skills-library/issue-scoper',
     storeExists: true,
     links: [
       {
@@ -221,8 +222,8 @@ const skillMappings: SkillMappingView[] = [
   },
   {
     skill: 'utf8-files',
-    agents: ['cursor'],
-    storePath: '~/.agents/skills-mapping-cursor/utf8-files',
+    agents: ['cursor'], exclude: [], disabled: false,
+    storePath: '~/.agents/skills-library/utf8-files',
     storeExists: true,
     links: [
       {
@@ -713,6 +714,23 @@ export async function handle(command: string, args?: Record<string, unknown>): P
       return ok(stale.map((d) => `[updated] ${d.agent}：已更新 ${d.composedPath}`).join('\n'));
     }
 
+    case 'skill_agents':
+      return [...new Set(mappings.map((m) => m.agent))];
+
+    case 'set_skill_scope': {
+      const item = skills.find((s) => s.name === args?.skill);
+      if (!item) throw new Error('找不到 skill');
+      const ids = args?.agents as string[];
+      item.agents = args?.scope === 'allow' ? ids : [];
+      item.exclude = args?.scope === 'exclude' ? ids : [];
+      item.disabled = args?.scope === 'disabled';
+      item.linkState = 'ok';
+      return '预览模式已更新使用范围';
+    }
+
+    case 'add_skills':
+      return { ok: false, exitCode: -1, output: '浏览器预览不执行安装，请使用桌面端。' };
+
     case 'list_skills':
       return skills;
 
@@ -746,12 +764,12 @@ export async function handle(command: string, args?: Record<string, unknown>): P
       if (idx >= 0) orphans.splice(idx, 1);
 
       const messages: Record<OrphanAction, string> = {
-        import: '已移入中心库，原位置建立 Hardlink',
-        privatize: `已移入专用库 ~/.agents/skills-mapping-${agent}，仅 ${agent} 可见；原位置建立 Junction`,
-        dedupe: '已删除散落副本，原位置建立 Hardlink 指向中心库',
-        'take-orphan': '已用散落版替换中心库；旧版备份在 ~/.agents/backup/；原位置建立 Hardlink',
-        'take-shared': '已采用中心库那份，散落副本删除，原位置建立 Hardlink',
-        delete: '已删除这份散落副本',
+        import: '已移入中心库，按范围同步链接',
+        privatize: `已移入原件库 ~/.agents/skills-library，仅 ${agent} 可见；原位置建立 Junction`,
+        dedupe: '已备份散落副本，按范围同步链接',
+        'take-orphan': '已用散落版替换中心库；旧版备份在 ~/.agents/backup/；按范围同步链接',
+        'take-shared': '已采用中心库那份，散落副本已备份，按范围同步链接',
+        delete: '已移至备份',
         'remove-link': '已删除坏链接',
       };
 
@@ -767,15 +785,15 @@ export async function handle(command: string, args?: Record<string, unknown>): P
           hash,
           fileCount,
           sizeBytes,
-          agents: [agent],
-          storePath: `~/.agents/skills-mapping-${agent}/${name}`,
+          agents: [agent], exclude: [], disabled: false,
+          storePath: `~/.agents/skills-library/${name}`,
           linkState: 'ok',
         });
         skills.sort((a, b) => a.name.localeCompare(b.name));
         skillMappings.push({
           skill: name,
-          agents: [agent],
-          storePath: `~/.agents/skills-mapping-${agent}/${name}`,
+          agents: [agent], exclude: [], disabled: false,
+          storePath: `~/.agents/skills-library/${name}`,
           storeExists: true,
           links: [
             {
@@ -798,14 +816,8 @@ export async function handle(command: string, args?: Record<string, unknown>): P
     case 'list_skill_mappings':
       return skillMappings;
 
-    case 'sync_skill_mappings': {
-      const dryRun = Boolean(args?.dryRun);
-      return skillMappings.map((m) =>
-        dryRun
-          ? `[最新] ${m.skill} → ${m.agents[0] ?? '?'} 已是最新，跳过`
-          : `[最新] ${m.skill} → ${m.agents[0] ?? '?'} 已是最新，跳过`,
-      );
-    }
+    case 'sync_skill_mappings':
+      return ['无需变更'];
 
     case 'remove_skill_mapping': {
       const skill = String(args?.skill ?? '');
@@ -825,7 +837,7 @@ export async function handle(command: string, args?: Record<string, unknown>): P
       }
       return ok(
         toShared
-          ? `已取消 ${skill} 的专用：本体已移入公共库`
+          ? `已取消 ${skill} 的专用：已改为通用`
           : `已取消 ${skill} 的专用：本体已备份到 ~/.agents/backup/ 后删除`,
       );
     }

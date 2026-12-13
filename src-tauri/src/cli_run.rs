@@ -2310,6 +2310,28 @@ fn run_skills(cmd: SkillsCmd) -> i32 {
     };
 
     match cmd {
+        SkillsCmd::Sync { dry_run } => {
+            run_skills_private(crate::cli::SkillsPrivateCmd::Sync { dry_run })
+        }
+        SkillsCmd::Scope {
+            skill,
+            scope,
+            agents,
+        } => match crate::skill_library::set_scope(&skill, &scope, agents) {
+            Ok(msg) => {
+                println!("{msg}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        },
+        SkillsCmd::Add { source, skills } => {
+            let result = skillscli::add(&source, &skills);
+            println!("{}", result.output);
+            result.exit_code
+        }
         SkillsCmd::List => {
             match skills::list_skills(&cfg.skills) {
                 Ok(list) => {
@@ -2327,6 +2349,16 @@ fn run_skills(cmd: SkillsCmd) -> i32 {
                             "{:<28} {:<8} {:>4}f {:>8}B {}{}",
                             s.name, managed, s.file_count, s.size_bytes, s.hash, tags
                         );
+                        let range = if s.disabled {
+                            "停用".into()
+                        } else if !s.agents.is_empty() {
+                            format!("仅 {}", s.agents.join(","))
+                        } else if !s.exclude.is_empty() {
+                            format!("排除 {}", s.exclude.join(","))
+                        } else {
+                            "通用".to_string()
+                        };
+                        println!("    {range}  {:?}", s.link_state);
                         // 描述独占一行。前面加四个空格做视觉缩进，
                         // 太长就截到 100 字符，完整内容在界面上看。
                         let desc: String = s.description.chars().take(100).collect();
@@ -2469,9 +2501,6 @@ fn run_skills(cmd: SkillsCmd) -> i32 {
 
 /// 专用 skill 子命令。
 ///
-/// 和 `skills apply --action privatize` 的关系：那个从散落扫描结果里挑一条就地
-/// 私有化，这个可以直接指定 skill 名和多个 agent。两者最终都调
-/// `skills::privatize_one`，只是取本体的路径来源不同。
 fn run_skills_private(cmd: crate::cli::SkillsPrivateCmd) -> i32 {
     use crate::cli::SkillsPrivateCmd;
 
@@ -2488,7 +2517,8 @@ fn run_skills_private(cmd: crate::cli::SkillsPrivateCmd) -> i32 {
                 .skills
                 .mappings
                 .iter()
-                .map(skills::inspect_private)
+                .filter(|m| !m.agents.is_empty())
+                .map(crate::skill_library::inspect)
                 .collect();
 
             if print_json(&views) {
@@ -2526,96 +2556,18 @@ fn run_skills_private(cmd: crate::cli::SkillsPrivateCmd) -> i32 {
         }
 
         SkillsPrivateCmd::Add { skill, agents } => {
-            // 校验 agent id：拼错的话目标位置算不出来，建完链接 agent 也读不到
-            let mut bad = Vec::new();
-            for a in &agents {
-                if crate::agents::find(a).is_none() {
-                    bad.push(a.clone());
+            match crate::skill_library::private_add(&skill, agents) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    0
                 }
-            }
-            if !bad.is_empty() {
-                eprintln!("不认识的 agent：{}", bad.join(", "));
-                eprintln!("可用值：{}", crate::agents::ids().join(" / "));
-                return 1;
-            }
-
-            // 找本体：优先 agent 自己的 skills 目录，其次公共库
-            let mut found: Option<std::path::PathBuf> = None;
-            for a in &agents {
-                if let Some(agent) = crate::agents::find(a) {
-                    let candidate = agent.skills_dir().join(&skill);
-                    if candidate.join("SKILL.md").exists() && !link::is_link(&candidate) {
-                        found = Some(candidate);
-                        break;
-                    }
-                }
-            }
-            if found.is_none() {
-                let candidate = skills::shared_skills_dir().join(&skill);
-                if candidate.join("SKILL.md").exists() {
-                    found = Some(candidate);
-                }
-            }
-            let Some(src) = found else {
-                eprintln!("找不到 {skill} 的目录。");
-                eprintln!("在下列位置都没找到含 SKILL.md 的目录：");
-                for a in &agents {
-                    if let Some(agent) = crate::agents::find(a) {
-                        eprintln!("  {}", agent.skills_dir().join(&skill).display());
-                    }
-                }
-                eprintln!("  {}", skills::shared_skills_dir().join(&skill).display());
-                eprintln!("\n先用 `agentcenter skills scan` 看它现在在哪。");
-                return 1;
-            };
-
-            // 第一个 agent 决定本体落在哪个专用库
-            let primary = &agents[0];
-            let r = match skills::privatize_one(&src, primary) {
-                Ok(m) => m,
                 Err(e) => {
-                    eprintln!("标记专用失败：{e}");
-                    return 1;
-                }
-            };
-            println!("{r}");
-
-            // 其余 agent：写进同一条记录，然后跑一次 sync 把链接建全
-            if agents.len() > 1 {
-                let mut cfg = match Config::load() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("读取配置失败: {e}");
-                        return 1;
-                    }
-                };
-                if let Some(m) = cfg.skills.mappings.iter_mut().find(|m| m.skill == skill) {
-                    m.agents = agents.clone();
-                    m.agents.dedup();
-                }
-                if let Err(e) = cfg.save() {
-                    eprintln!("写配置失败: {e}");
-                    return 1;
-                }
-                match skills::sync_private_links(false) {
-                    Ok(log) => {
-                        for line in log {
-                            if line.contains(&skill) {
-                                println!("{line}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("建链接失败：{e}");
-                        return 1;
-                    }
+                    eprintln!("{e:#}");
+                    1
                 }
             }
-
-            0
         }
-
-        SkillsPrivateCmd::Sync { dry_run } => match skills::sync_private_links(dry_run) {
+        SkillsPrivateCmd::Sync { dry_run } => match crate::skill_library::sync(dry_run) {
             Ok(log) => {
                 if print_json(&log) {
                     return 0;
@@ -2632,7 +2584,7 @@ fn run_skills_private(cmd: crate::cli::SkillsPrivateCmd) -> i32 {
         },
 
         SkillsPrivateCmd::Remove { skill, to_shared } => {
-            match skills::remove_private(&skill, to_shared) {
+            match crate::skill_library::remove_private(&skill, to_shared) {
                 Ok(msg) => {
                     println!("{msg}");
                     0

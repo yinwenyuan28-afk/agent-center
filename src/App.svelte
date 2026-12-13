@@ -43,7 +43,7 @@
   }[] = [
     { id: 'mappings', label: 'AGENTS文档映射', hint: 'AGENTS.md' },
     { id: 'skills', label: 'Skills', hint: '中心库' },
-    { id: 'store', label: 'Skills 更新', hint: '第三方' },
+    { id: 'store', label: 'Skills 安装与更新', hint: '第三方' },
     // Provider 一项两页：管池子、管分配
     {
       id: 'providers',

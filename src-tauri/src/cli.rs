@@ -137,7 +137,7 @@ pub enum SkillsCmd {
 
         /// 处置动作：
         /// import（移入中心库）/ privatize（标记为当前 agent 专用）/
-        /// dedupe（删副本改链接）/
+        /// dedupe（备份副本并同步）/
         /// take-orphan（采用散落版）/ take-shared（采用中心库版）/
         /// delete（只删不建链接）/ remove-link（删坏链接）
         #[arg(long)]
@@ -157,11 +157,26 @@ pub enum SkillsCmd {
         add: Vec<String>,
     },
 
-    /// 管理「只给某几个 agent 用」的专用 skill
-    ///
-    /// 专用 skill 的本体放在 `~/.agents/skills-mapping-<agent>/`，
-    /// 不进公共库 `~/.agents/skills` —— 否则所有 agent 都会读到它。
-    /// agent 目录里放一个指向本体的链接，它照常能读。
+    /// 同步旧目录和所有范围的链接，--dry-run 只预览
+    Sync {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 修改范围，allow 与 exclude 可重复指定 --agent
+    Scope {
+        skill: String,
+        #[arg(value_parser=["common","allow","exclude","disabled"])]
+        scope: String,
+        #[arg(long = "agent", value_delimiter = ',')]
+        agents: Vec<String>,
+    },
+    /// 在临时用户目录运行第三方安装并按规则挂载
+    Add {
+        source: String,
+        #[arg(long = "skill", short = 's')]
+        skills: Vec<String>,
+    },
+    /// 兼容原有白名单命令
     Private {
         #[command(subcommand)]
         cmd: SkillsPrivateCmd,
@@ -184,19 +199,16 @@ pub enum SkillsPrivateCmd {
 
     /// 把一个 skill 标记为某个 agent 专用
     ///
-    /// 从 agent 自己的 skills 目录或公共库里取本体，移进
-    /// `~/.agents/skills-mapping-<agent>/`，原位置建链接并写记录。
     Add {
         /// skill 名
         skill: String,
 
         /// 归属哪个 agent，可重复传多个。
-        /// 第一个 agent 的专用库目录存放本体
         #[arg(long = "agent", required = true)]
         agents: Vec<String>,
     },
 
-    /// 重建专用 skill 的链接
+    /// 同步原件与所有使用范围的链接
     ///
     /// 幂等：已经是对的链接直接跳过。链接断了、agent 重装后丢失时用它。
     Sync {
@@ -205,13 +217,12 @@ pub enum SkillsPrivateCmd {
         dry_run: bool,
     },
 
-    /// 取消专用，把 skill 移回公共库或删掉
+    /// 取消专用，改为通用或将原件移至备份
     Remove {
         /// skill 名
         skill: String,
 
-        /// 移回公共库 `~/.agents/skills`，变成所有 agent 都能用。
-        /// 不加这个参数则先备份到 ~/.agents/backup/ 再删除
+        /// 改为通用。不加此参数则移至历史备份。
         #[arg(long)]
         to_shared: bool,
     },

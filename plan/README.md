@@ -159,12 +159,12 @@ qoder / codebuddy / workbuddy 没有单一指令文件（workbuddy 是 SOUL/IDEN
 
 ### skill 收集
 
-`agentcenter collect` 默认只预览，加 `--apply` 才动手。
+`agentcenter skills collect` 默认只预览，加 `--apply` 才动手。
 
 | 情况 | 处理 |
 |---|---|
-| 目标里没有同名 skill | 移入 `~/.agents/skills/`，原位置建 junction 指回来 |
-| 同名且哈希相同 | 删掉副本，原位置建 junction |
+| 目标里没有同名 skill | 移入统一原件库，按范围挂载 |
+| 同名且哈希相同 | 备份副本，按范围挂载 |
 | 同名但内容不同 | **不动**，列进冲突表交用户决定 |
 | 目录是坏的链接 | 只报告，不自动删 |
 
@@ -196,41 +196,13 @@ qoder / codebuddy / workbuddy 没有单一指令文件（workbuddy 是 SOUL/IDEN
   第一版只改了 GUI，CLI 跑 `sync` 时合成不会发生 —— 隔离环境实测时发现的
 - 合成文件是可再生派生物；片段（用户内容）在覆盖和删除前都走 `link::backup_file_copy`
 
-### 专用 skill（2026-11-18）
+### Skill 原件库与第三方命令（2026-12-13）
 
-有些 skill 只对一个 agent 有意义（本机实例：cursor 的 `issue-scoper`、`utf8-files`）。放进
-`~/.agents/skills` 会让 19 个 agent 都读到，等于给别的 agent 加噪声。
-
-| 类型 | 本体位置 | 谁能读到 |
-|---|---|---|
-| 公共 | `~/.agents/skills/<名字>/` | 所有 agent |
-| 专用 | `~/.agents/skills-mapping-<agent>/<名字>/` | `[[skills.mappings]]` 里列出的 agent |
-
-agent 目录里那一份是指向本体的 junction，agent 读取方式不变，公共库列表里不出现它。
-同一份本体可给多个 agent 用（`agents = ["cursor", "zcode"]`），第一个 agent 决定本体落在哪个专用库。
-
-为什么要有记录而不是靠扫描推断：链接断了（本体被删、agent 重装、目录被挪）时 agent 那边表现为
-「skill 莫名不见」，界面上没有报错。有记录才能逐条检查每个位置、报出断链 / 缺失，并一键重建。
-
-实现要点：
-
-- `skills::private_skills_root(agent)` 给出专用库路径，跟着 `AGENTCENTER_HOME` 走
-- `skills::privatize_one(src, agent)` 搬本体 + 写记录，链接统一交给 `sync_private_links` 建
-  （本体可能来自公共库，那里不能留链接；两种情况共用一份建链接逻辑）
-- `skills::sync_private_links(dry_run)` 幂等重建；本体不存在时只报错不造链接
-- `skills::remove_private(skill, to_shared)` 先删链接、再动本体、最后删记录；`to_shared` 移回公共库，
-  否则先复制进 `~/.agents/backup/` 再删
-- `OrphanAction::Privatize` 只对 `unique` 关系开放；集中库已有同名项时拒绝（那是公共的）
-
-### 集成 npx skills
-
-调查报告里的三个硬约束：
-
-1. **不固定写死 CLI 路径**。优先找全局 `skills`，找不到用 `npx skills`。绝不硬编码 `_npx\<hash>\...`，那个目录会被清掉。
-2. **"版本"是内容哈希不是版本号**。`.skill-lock.json` 里 GitHub 源是 git tree SHA，其它源是 SHA-256。界面展示「来源仓库 + 装置时间 + 哈希前 8 位」，不假装有 v1.2.3。
-3. **`update`/`check` 没有 JSON**。`check` 有更新时退出码为 1；`update` 输出带颜色的英文文本，原样透传到界面日志区。
-
-**已知风险**：`npx skills update` 会按自己的目录表写文件，可能把 junction 换回真实目录。更新完必须再跑一次 `agentcenter sync`。
+- `skill_library.rs` 将旧公共库、专用库和收藏目录迁入 `~/.agents/skills-library`。旧收藏及缺少归属记录的专用项先记为停用，防止同步时被当成通用。历史备份不参与扫描。
+- 不记录通用规则。白名单 `agents`、黑名单 `exclude`、停用 `disabled = true` 三者互斥。只同步已安装 agent 的实际技能目录，缺失链接可重建，多余的受管链接会撤销。遇到真实目录或外部链接时先报告冲突。
+- `skillscli.rs` 选择已有的全局或缓存入口。安装、检查与更新都使用独立的 HOME 和 USERPROFILE，并清除 XDG_STATE_HOME、CODEX_HOME 等路径覆盖，避免第三方命令绕过名单或修改真实版本记录。安装使用空目录，更新和检查复制原件。检查结果只读，执行失败不发布临时输出。
+- `agentcenter skills sync --dry-run` 用来预览。命令行和管理页都调用同一套同步逻辑。原生 `npx skills` 命令仍能绕过包装，不能给公共目录建立指向整个原件库的链接。
+- 验证使用 `cargo test --offline --manifest-path src-tauri/Cargo.toml`、`npm run verify` 和 `node scripts/check-skill-library.mjs`。后者需要先构建调试版，使用模拟 CLI 验证原件、版本记录和链接，不访问外部仓库。前端类型检查依赖 `src/vite-env.d.ts` 提供 PNG 等资源声明。
 
 ### git 集成
 
@@ -251,7 +223,7 @@ agent 目录里那一份是指向本体的 junction，agent 读取方式不变�
 | 0 | 环境准备：Build Tools + rustup | **待用户安装**，Rust 与 MSVC 均未装 |
 | 1 | 链接引擎 + 指令映射 | 代码完成，前端已验收；待 Rust 环境就绪后编译验证 |
 | 2 | skill 收集与标签 | 代码完成，待编译验证 |
-| 3 | npx skills 集成 | 代码完成，待编译验证 |
+| 3 | 第三方 skill 安装与更新 | 已完成隔离测试 |
 | 4 | git 集成 | 代码完成，待编译验证 |
 | 5 | Svelte 界面四个页面 | **已验收**：浏览器里跑通全部四页与按钮交互 |
 | 6 | npm 打包 | 转发层已写好，待编译出 exe 后验证 |
@@ -325,7 +297,7 @@ agent 目录里那一份是指向本体的 junction，agent 读取方式不变�
 
 只有「删除」不进备份 —— 那是用户明确要求的真删除，确认框里写明了这一点。
 
-「一键收集」保留，只处理 `unique` 和 `identical`；冲突仍要人逐条决定。
+批量收集仅保留在「扫描散落 skill」弹窗内，处理中心库没有的项和内容相同的副本。批量操作后统一刷新一次清单，冲突仍逐条决定。
 
 **验证**
 
@@ -476,7 +448,7 @@ CLI 分支调用 `ensure_output_channel()`。
 |---|---|---|
 | `git.rs` | `git()` | `git` |
 | `link.rs` | junction 分支 | `cmd /C mklink` |
-| `skillscli.rs` | `skills_command()` / `which_skills()` | `cmd` / `npx` / `skills` / `sh` |
+| `skillscli.rs` | `Stage::command` | `node` |
 | `providers/opencode.rs` | 版本探测两处 | `opencode` / `powershell` |
 
 **验证**（关键是父进程必须真的没有控制台，否则子进程会继承终端的控制台，测不出区别）：
@@ -503,10 +475,10 @@ CLI 回归：`agentcenter status` 输出正常、退出码正确。
 - **降级链生效**：在当前无开发者模式环境下跑，确认不弹 UAC 也能完成（走 junction / hardlink 分支）
 - **幂等**：连续跑两次 `sync`，第二次必须零改动
 - **git 不被偷改**：每次操作前后 `git status --short`，只允许预期内路径变化
-- **npx skills 不被破坏**：`collect` 后跑 `npx skills list -g --json`，确认 6 个受管 skill 仍为 tracked
+- **第三方更新**在独立用户目录使用原件副本，验证非零退出码不会改变原件和版本记录。
 
 ## 已知风险
 
 1. **`~/.agents` 是 197 个文件的 git 仓库**，有远端 `git@github.com:yinwenyuan28-afk/.agents.git`，17 次提交，工作区干净。收集 skill 会改变磁盘布局，建议先 dry-run 看清单再放行。
-2. **`npx skills update` 可能打断链接**。这是那个 CLI 自身的行为，工具只能做到更新后提醒重跑 sync，做不到阻止。
+2. 直接运行原生第三方工具会绕过 AgentCenter 的独立工作目录。安装和更新应使用上面的包装命令。
 3. **`.codex/AGENTS.md` 是 0 字节空文件**。同步时会把它移进备份目录，然后建成指向母版的链接。如果 Codex 因为没有内容而正常工作，这一步不会有副作用；如果有其他机制依赖它存在，需要提前确认。

@@ -86,7 +86,7 @@ fn backup_root() -> PathBuf {
 ///
 /// 用时间戳分子目录，避免同一秒内多次备份互相覆盖；
 /// 如果时间戳目录已存在就加序号后缀。
-fn move_to_backup(path: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn move_to_backup(path: &Path) -> anyhow::Result<PathBuf> {
     let dest = new_backup_slot(path)?;
     fs::rename(path, &dest)?;
     Ok(dest)
@@ -494,7 +494,7 @@ fn apply(kind: LinkKind, target: &Path, source: &Path, is_dir: bool) -> anyhow::
 }
 
 /// 递归复制目录。
-fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;

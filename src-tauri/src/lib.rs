@@ -13,6 +13,7 @@ pub mod link;
 pub mod mcp;
 pub mod proc;
 pub mod providers;
+pub mod skill_library;
 pub mod skills;
 pub mod skillscli;
 pub mod types;
@@ -43,6 +44,9 @@ pub fn run_gui() {
             commands::save_agent_doc,
             commands::compose_agent_docs,
             commands::list_skills,
+            commands::skill_agents,
+            commands::set_skill_scope,
+            commands::add_skills,
             commands::set_skill_tags,
             commands::scan_orphans,
             commands::collect_skills,
