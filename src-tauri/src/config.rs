@@ -174,6 +174,13 @@ impl UsageConfig {
     }
 }
 
+/// 模型参数导入偏好。空字符串表示不指定来源，保留原来的手动选择方式。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderImportConfig {
+    #[serde(default)]
+    pub preferred_agent: String,
+}
+
 /// 完整的配置文件结构。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -187,6 +194,32 @@ pub struct Config {
     /// token 用量统计的启用名单
     #[serde(default)]
     pub usage: UsageConfig,
+    #[serde(default)]
+    pub provider_import: ProviderImportConfig,
+}
+
+/// 只编辑指定配置文件的导入来源，保留其他设置和注释。返回文件写入结果。
+pub(crate) fn save_import_preference(path: &Path, agent: &str) -> anyhow::Result<()> {
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc = original
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("无法解析 agentcenter.toml，请检查文件格式"))?;
+    if doc.get("provider_import").is_none() {
+        doc["provider_import"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let section = doc["provider_import"]
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("请检查 agentcenter.toml 的 [provider_import] 设置"))?;
+    section.insert("preferred_agent", toml_edit::value(agent));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, doc.to_string())?;
+    Ok(())
 }
 
 /// 把配置里的 `~` 展开成真实家目录。

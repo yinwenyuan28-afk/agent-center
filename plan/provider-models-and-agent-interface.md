@@ -206,7 +206,38 @@ pub struct ModelSpec {
 
 provider 级的删除照旧：母版里有、但没分配给某个 agent 的整个 provider 会移除。
 
-### 回填
+### 从 Agent 配置导入（2026-12-13）
+
+界面改用 `preview_provider_import` 和 `apply_provider_import`。第一次点击只扫描，
+按地址和模型 ID 展示新增项与字段差异。确认时只传版本和候选编号，重新扫描并校验后写入主库。
+取消、空选择、同一字段多选、缺少新模型或新 Provider 的必选项、主库或来源变化均不写入。
+
+- 地址忽略主机大小写和尾部斜杠，区分 HTTP、HTTPS 和路径大小写。重复地址有多个主库目标时跳过，同名不同地址为新 ID 加数字后缀。
+- 同一地址只留一把密钥，预览只显示指纹。无可用明文密钥时仍可补充已有 Provider 的模型。
+- 默认勾选无冲突的新增与补空项。模型输入输出参数可通过设置指定首选来源。覆盖密钥、协议或已有模型参数需明确选择。协议只改来源 Agent 的设置，不改变已有 Provider 的默认协议。
+- 新 Provider 不自动分配，导入不调用同步。后续应用前先检查分配，以免移除未启用的同名配置。
+- Pi 需合并读取 `models.json` 和旧的 `auth.json`，只遍历后者会漏掉内联密钥。OpenCode 的 `.jsonc` 复用写入端的注释解析。DSH 按写入端的目录读取 `llm-pi-ai.config.providers` 和共享凭证，兼容旧顶层配置。
+- Hermes 识别 `anthropic_messages` 与 `codex_responses`，不把它们误读为 Chat。只有 `model` 时也导入该模型。Codex 的顶层模型只归当前选中的 Provider，Claude 读取默认模型和各档位映射中的模型 ID。
+- 通过 `cargo test --offline --manifest-path src-tauri/Cargo.toml --lib` 检查导入及扫描逻辑。
+
+### 模型参数首选来源（2026-12-13）
+
+- 「设置」页自动保存 `[provider_import].preferred_agent`。设置只影响「从 Agent 配置导入」，不触发导入、分配或同步。
+- `providers/import.rs` 按端点、模型 ID、字段匹配首选值，只处理输入类型、输出类型、上下文长度和最大输出长度。不能调整全局扫描顺序，否则可能改变新 Provider 的默认协议或标识。
+- 同值合并后保留首选标记，首选 Agent 自身存在多个冲突值时不自动选择。首选值已等于主库时，不勾选其他来源的覆盖项。
+- 预览默认只补空。用户可以批量勾选首选来源的覆盖项，已手动选择的其他值保持不变。确认时重新核对来源偏好，修改设置后需重新扫描。
+- 测试覆盖 ZCode、Pi 和 OpenCode 同时提供参数、切换来源、重复导入、保留配置文件其他设置，以及设置改变后旧预览失效。
+
+### ZCode 图片输入误判修复（2026-12-13）
+
+旧扫描器只读 `config.json`。当旧文件记录 `text`，而当前 `provider_config.json` 只写上下文长度时，预览会错误地把删除 `image` 标成首选。
+
+- 新版按供应商 ID 和模型 ID 读取模型规则，手动规则在普通规则之后处理。图片输入未声明时保持未知，不使用旧文件的文本列表代替。
+- 有首选来源时，其他 Agent 只提供较少输入类型的候选不用于缩减主库能力。取消首选后仍可手动比较差异。
+- 同步时更新同一供应商、同一模型的上下文长度，保留已设置的 `inputFormat`、启用状态和其他模型选项。
+- 回归测试覆盖图片能力未设置、开启、关闭三种状态，以及更新上下文时保留图片设置。
+
+### 命令行补充已有模型参数
 
 `agentcenter models backfill [--dry-run]` + Tauri `backfill_models()`：
 
@@ -241,7 +272,7 @@ provider 的编辑表单里加模型编辑器：
 
 - `AgentColumn` 加 `singleSlot`，前端删掉 5 处 `agent === 'claude'` 写死
 - 「已分配」标签从裸 id 改成从 `matrix.columns` 反查 `label`
-- 顶部加「从配置回填模型」按钮
+- 顶部「从 Agent 配置导入」打开只读预览，确认后写入主库
 - 边界说明文案改成「单槽位的 agent 只有一个生效」，不再写死 Claude 和具体 agent 名
 
 ## 四、Claude / Codex 的模型映射修复

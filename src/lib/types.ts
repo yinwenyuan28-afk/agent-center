@@ -512,6 +512,47 @@ export interface CursorByokPlan {
   noop: boolean;
 }
 
+/** 首选 Agent 标识及可选来源的标识、显示名。 */
+export interface ProviderImportSettings {
+  preferredAgent: string;
+  agents: [string, string][];
+}
+
+/** 本轮扫描预览，只有确认时才提交版本和选项编号。 */
+export interface ProviderImportPreview {
+  revision: string;
+  preferredLabel: string;
+  groups: ProviderImportGroup[];
+  skipped: string[];
+}
+
+/** 同一端点的变更及目标主库记录。 */
+export interface ProviderImportGroup {
+  id: string;
+  name: string;
+  baseUrl: string;
+  kind: string;
+  isNew: boolean;
+  rows: ProviderImportRow[];
+}
+
+/** 每行最多采用一个来源，current 为空时可安全补充。 */
+export interface ProviderImportRow {
+  action: 'key' | 'protocol' | 'model' | 'field';
+  model: string;
+  label: string;
+  current: string;
+  preferredId: number | null;
+  options: ProviderImportOption[];
+}
+
+/** 密钥只展示指纹。 */
+export interface ProviderImportOption {
+  id: number;
+  source: string;
+  value: string;
+}
+
 /** 一条模型回填记录。 */
 export interface BackfillLine {
   provider: string;

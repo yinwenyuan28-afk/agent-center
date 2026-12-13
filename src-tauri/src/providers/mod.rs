@@ -21,6 +21,7 @@ pub mod dsh;
 pub mod gemini;
 pub mod grok;
 pub mod hermes;
+pub mod import;
 pub mod kimi;
 pub mod matrix;
 pub mod minimax;

@@ -620,6 +620,38 @@ pub fn diff_providers() -> Result<crate::types::ProviderDiffReport, String> {
     })
 }
 
+/// 获取模型输入输出参数的首选 Agent 和来源选项。
+#[tauri::command]
+pub fn provider_import_settings() -> Result<crate::types::ProviderImportSettings, String> {
+    crate::providers::import::settings().map_err(|e| e.to_string())
+}
+
+/// 保存首选 Agent 的标识，返回保存结果，不执行导入。
+#[tauri::command]
+pub fn set_provider_import_preference(agent: String) -> Result<(), String> {
+    crate::providers::import::set_preference(&agent).map_err(|e| e.to_string())
+}
+
+/// 读取本地配置并返回脱敏预览。磁盘扫描放到工作线程以免窗口卡住。
+#[tauri::command]
+pub async fn preview_provider_import() -> Result<crate::types::ProviderImportPreview, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::providers::import::preview().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "导入预览失败，请重新扫描".to_string())?
+}
+
+/// 仅提交预览版本和已选编号，后端复查后返回写入项数。
+#[tauri::command]
+pub async fn apply_provider_import(revision: String, ids: Vec<usize>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::providers::import::apply(&revision, &ids).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "导入失败，请检查主库后重新扫描".to_string())?
+}
+
 /// 从各 agent 现有配置回填模型元数据到母版。
 ///
 /// 只补母版里空着的字段，不覆盖已有值。`dry_run` 时只算报告不写盘。

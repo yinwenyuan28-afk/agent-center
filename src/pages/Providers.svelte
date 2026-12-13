@@ -31,7 +31,6 @@
     listProviders,
     providerMatrix,
     readProvidersToml,
-    backfillModels,
     saveProvider,
     setProviderRow,
     syncProviders,
@@ -58,6 +57,7 @@
   import Tip from '../lib/components/Tip.svelte';
   import Log from '../lib/components/Log.svelte';
   import CursorByok from '../lib/components/CursorByok.svelte';
+  import ProviderImport from '../lib/components/ProviderImport.svelte';
 
   /**
    * 组件参数。
@@ -389,24 +389,14 @@
     else m.reasoningEfforts.push(value);
   }
 
-  /** 从各 agent 现有配置回填模型元数据。 */
-  async function doBackfill() {
-    busy = true;
-    try {
-      const r = await backfillModels(false);
-      if (r.lines.length === 0) {
-        log = '没有可回填的字段（母版里的模型元数据都已齐全，或各 agent 配置里读不到）。';
-      } else {
-        const lines = r.lines.map(
-          (l) => `${l.provider} / ${l.model}  ← ${l.source}\n    ${l.filled.join(', ')}`,
-        );
-        log = `${lines.join('\n')}\n\n共补 ${r.filledFields} 个字段${r.wrote ? '，已写入母版' : ''}。`;
-      }
-      await load();
-    } catch (e) {
-      log = `回填失败：${e instanceof Error ? e.message : String(e)}`;
-    } finally {
-      busy = false;
+  let importing = $state(false);
+
+  /** 取消时只关闭预览，成功时显示实际导入数量并刷新两个视角的数据。 */
+  function closeImport(count?: number) {
+    importing = false;
+    if (count) {
+      log = `已将 ${count} 项更改导入主库，Agent 配置保持不变。`;
+      void load();
     }
   }
 
@@ -1016,7 +1006,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key !== 'Escape' || busy) return;
+    if (e.key !== 'Escape' || busy || importing) return;
     if (isNew || editing) cancelEdit();
     else if (claudeMapDialog) closeClaudeMapDialog();
     else if (onboardingDialog) onboardingDialog = null;
@@ -1065,8 +1055,8 @@
 
   <span class="flex-1"></span>
   <Button variant="ghost" onclick={openRaw} disabled={busy}>编辑 TOML</Button>
-  <Button variant="ghost" onclick={doBackfill} disabled={busy || loading}>
-    从配置回填模型
+  <Button variant="ghost" onclick={() => (importing = true)} disabled={busy || loading}>
+    从 Agent 配置导入
   </Button>
   <Button variant="ghost" onclick={load} disabled={busy}>
     <RefreshCw size={14} />
@@ -1075,6 +1065,10 @@
 </div>
 
 
+
+{#if importing}
+  <ProviderImport onClose={closeImport} />
+{/if}
 
 <!-- 编辑对话框。点遮罩或取消关闭，不自动保存。 -->
 {#if isNew || editing}

@@ -30,6 +30,8 @@ import type {
   OrphanActionResult,
   OrphanSkill,
   ProviderDiffReport,
+  ProviderImportPreview,
+  ProviderImportSettings,
   ProviderMatrix,
   ProviderSyncReport,
   ProviderView,
@@ -252,6 +254,20 @@ export const saveProvider = (p: {
     codexModelCatalogUrl: p.codexModelCatalogUrl,
     note: p.note,
   });
+
+/** 获取模型参数的首选来源和可选 Agent 列表，不读取凭证。 */
+export const providerImportSettings = () => call<ProviderImportSettings>('provider_import_settings');
+
+/** 保存首选 Agent 的标识，传空字符串恢复手动选择。 */
+export const setProviderImportPreference = (agent: string) =>
+  call<void>('set_provider_import_preference', { agent });
+
+/** 只读扫描 Agent 配置，返回可选择的差异和跳过原因。 */
+export const previewProviderImport = () => call<ProviderImportPreview>('preview_provider_import');
+
+/** 提交预览版本和选项编号，返回写入主库的项目数。 */
+export const applyProviderImport = (revision: string, ids: number[]) =>
+  call<number>('apply_provider_import', { revision, ids });
 
 /** 从各 agent 现有配置回填模型元数据。dryRun 时只算报告不写盘。 */
 export const backfillModels = (dryRun: boolean) =>

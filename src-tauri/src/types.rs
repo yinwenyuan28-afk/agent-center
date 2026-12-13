@@ -618,6 +618,57 @@ impl ClaudeModelMap {
     }
 }
 
+/// 设置页只需要已保存的标识与来源列表，无需扫描密钥。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderImportSettings {
+    pub preferred_agent: String,
+    pub agents: Vec<(String, String)>,
+}
+
+/// 一次只读扫描的结果。确认时仅回传版本和所选编号，密钥留在后端。
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderImportPreview {
+    pub revision: String,
+    pub preferred_label: String,
+    pub groups: Vec<ProviderImportGroup>,
+    pub skipped: Vec<String>,
+}
+
+/// 按主库端点分组，显示实际将写入的标识和默认协议。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderImportGroup {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub kind: String,
+    pub is_new: bool,
+    pub rows: Vec<ProviderImportRow>,
+}
+
+/// 同一字段可有多个候选值，最多采用一个。current 为空表示新增或补空。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderImportRow {
+    pub action: String,
+    pub model: String,
+    pub label: String,
+    pub current: String,
+    pub preferred_id: Option<usize>,
+    pub options: Vec<ProviderImportOption>,
+}
+
+/// 候选值使用可读摘要，API 密钥仅展示指纹。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderImportOption {
+    pub id: usize,
+    pub source: String,
+    pub value: String,
+}
+
 /// 一条模型回填记录。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

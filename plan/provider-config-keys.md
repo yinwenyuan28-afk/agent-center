@@ -497,6 +497,10 @@ CC Switch 没有这个工具。下面全是我们的注入器（本机实测）�
 
 `provider_config.json` 的 `api.type`：`anthropic-messages`、`openai-responses`、`openai-chat-completions`。Google 这一类也写成 `openai-chat-completions`。
 
+导入自定义供应商时优先读取 `provider_config.json` 的 `providerRules`、`providerModelRules` 和
+`manualProviderModelRules`。模型的 `config.properties.inputFormat.supportsImage` 未声明时，
+无法据此判断图片能力。同步上下文长度时保留原有输入类型和其他模型选项。
+
 > 查找：`src-tauri/src/providers/zcode.rs` 的 `to_zcode_provider` 和 `to_personal_provider_rule`。
 
 ## WorkBuddy

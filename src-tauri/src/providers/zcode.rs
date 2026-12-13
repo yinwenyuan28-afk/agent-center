@@ -119,35 +119,44 @@ fn to_personal_provider_rule(provider_id: &str, p: &Provider) -> Value {
     })
 }
 
-fn personal_model_rules(provider_id: &str, p: &Provider) -> Vec<Value> {
-    let specs: Vec<&ModelSpec> = if p.models.is_empty() {
-        Vec::new()
-    } else {
-        p.models.iter().collect()
-    };
-
-    if specs.is_empty() {
-        return vec![json!({
-            "modelId": "default",
-            "providerId": provider_id,
-            "config": { "properties": { "contextWindow": 128000 } }
-        })];
+/// 按供应商和模型标识更新上下文长度，返回合并后的规则。
+/// 不能重新生成整条规则，否则会删除 ZCode 设置页保存的 inputFormat 和推理选项。
+fn personal_model_rule(
+    existing: &[Value],
+    provider_id: &str,
+    model_id: &str,
+    context: u64,
+) -> anyhow::Result<Value> {
+    let mut rule = existing.iter()
+        .find(|r| r["providerId"] == provider_id && r["modelId"] == model_id)
+        .cloned()
+        .unwrap_or_else(|| json!({"providerId": provider_id, "modelId": model_id}));
+    if !rule["config"].is_null() && !rule["config"].is_object() {
+        anyhow::bail!("ZCode 模型 {model_id} 的 config 格式异常，已停止写入");
     }
+    if !rule["config"]["properties"].is_null() && !rule["config"]["properties"].is_object() {
+        anyhow::bail!("ZCode 模型 {model_id} 的 properties 格式异常，已停止写入");
+    }
+    rule["config"]["properties"]["contextWindow"] = json!(context);
+    Ok(rule)
+}
 
-    specs
-        .into_iter()
-        .map(|spec| {
-            json!({
-                "modelId": spec.id,
-                "providerId": provider_id,
-                "config": {
-                    "properties": {
-                        "contextWindow": spec.context_or_default()
-                    }
-                }
-            })
-        })
-        .collect()
+/// 更新上下文后，ZCode 保存的图片输入设置应保持原样，不能带到另一家同名模型。
+#[cfg(test)]
+#[test]
+fn preserve_zcode_input_format_on_sync() {
+    let rules = [json!({
+        "providerId": "one", "modelId": "flash",
+        "config": { "enabled": true, "properties": {
+            "contextWindow": 4096, "inputFormat": {"supportsImage": true}
+        }}
+    })];
+    let updated = personal_model_rule(&rules, "one", "flash", 8192).unwrap();
+    assert_eq!(updated["config"]["properties"]["contextWindow"], 8192);
+    assert_eq!(updated["config"]["properties"]["inputFormat"]["supportsImage"], true);
+    assert_eq!(updated["config"]["enabled"], true);
+    let added = personal_model_rule(&rules, "two", "flash", 16384).unwrap();
+    assert_eq!(added["config"]["properties"], json!({"contextWindow": 16384}));
 }
 
 fn make_model_entry(spec: &ModelSpec) -> Value {
@@ -606,8 +615,15 @@ fn plan_personal_config(
         model_rules.retain(|r| {
             r.get("providerId").and_then(|v| v.as_str()) != Some(provider_id.as_str())
         });
-        let new_model_rules = personal_model_rules(&provider_id, p);
-        model_rules.extend(new_model_rules);
+        if p.models.is_empty() {
+            model_rules.push(personal_model_rule(&before_models, &provider_id, "default", 128000)?);
+        } else {
+            for model in &p.models {
+                model_rules.push(personal_model_rule(
+                    &before_models, &provider_id, &model.id, model.context_or_default(),
+                )?);
+            }
+        }
         if model_rules != before_models {
             changed = true;
         }

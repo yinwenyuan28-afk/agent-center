@@ -23,8 +23,31 @@ Provider 和 MCP 用同一套交互：默认只列清单，点某一行的「分
 
 模型元数据在 provider 编辑表单里：每个模型一行摘要（`1M ctx · 128K out · text`），
 点开填上下文窗口、输出上限、输入模态、推理档位。留空表示「不指定」，
-注入时沿用该 agent 配置里的现有值。已有配置里的真实元数据可以一键回填
-（`agentcenter models backfill`）。
+注入时沿用该 agent 配置里的现有值。
+
+**从 Agent 配置导入**。在「provider 管理」点击同名按钮，先预览来源和差异。
+默认勾选新增 Provider、模型和缺失参数。已有值默认保留，若要更新密钥、模型参数或某个
+Agent 使用的协议，逐项选择即可。
+预览用密钥指纹区分不同的密钥，指纹是根据密钥计算出的短标识。
+
+侧栏的「设置」包含「Provider 模型参数导入」和「Claude & Codex」两个分区。
+后者可调整 Claude Code 首次引导、Codex 登录方式和连接参数。更改会直接写入对应工具的本地配置。
+
+**设置 → Provider 模型参数导入 → 优先读取的 Agent**。选定 ZCode 后，
+所有 Provider 的输入类型、输出类型、上下文长度和最大输出长度都会逐项优先读取 ZCode。
+某项缺失时，其他 Agent 提供的唯一值可用于补空。多个值不一致且没有明确首选值时，手动选择来源。
+ZCode 自定义供应商的输入类型优先读取 `~/.zcode/v2/provider_config.json`。
+如果当前模型没有明确配置图片能力，旧配置中的 `text` 不会被标为首选。
+设置首选来源后，其他 Agent 只支持主库输入类型的一部分时，预览不会建议删掉其余类型。
+已有值默认保留，可在预览中批量勾选首选来源的覆盖项，再确认导入。
+密钥、协议、推理档位和价格等其他字段不参与排序。
+设置自动保存在 `~/.agents/agentcenter.toml` 的 `[provider_import]` 段，
+例如 `preferred_agent = "zcode"`。选择「不指定」可恢复手动处理冲突。
+
+点击「确认导入」才写入 `~/.agents/providers.toml`，密钥按主库原有格式以明文保存。
+未读到可用地址或新增时缺少明文密钥的条目会列在「已跳过」中。导入不更改 Agent 文件，
+也不自动分配新 Provider。之后如要「应用到各 agent」，请先核对分配，未启用的同名配置可能被移除。
+命令行 `agentcenter models backfill` 仍只补充已有模型的缺失字段。
 
 **协议按 agent 分开。** 同一个端点在不同 agent 里用的协议可能完全不同——
 实测 `opencode.ai/zen/go` 在 ZCode 里是 anthropic、在 Pi 里是 openai-responses。
@@ -183,7 +206,7 @@ agentcenter claude status            # Claude Code 是否会显示首次引导
 agentcenter claude skip              # 跳过首次引导（写 ~/.claude.json 的 hasCompletedOnboarding）
 agentcenter claude restore           # 恢复首次引导（删掉那个键）
 
-agentcenter models backfill          # 从各 agent 现有配置回填模型元数据
+agentcenter models backfill          # 从各 agent 配置补充已有模型的缺失参数
 agentcenter models backfill --dry-run # 只看将补哪些字段
 agentcenter agents                   # 列出所有 agent 及其支持的能力
 

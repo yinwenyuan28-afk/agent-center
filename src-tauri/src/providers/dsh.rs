@@ -77,7 +77,7 @@ impl DshInjector {
     /// `web` / `desktop` 总是写（目录不存在就创建），`headless` / `acp`
     /// 只在已存在时写 —— 没在用这些 profile 的机器不该被凭空造目录。
     /// `sdk` / `sdk-minimal` 是嵌入用途，DSH 自己托管，不写。
-    fn target_profile_dirs() -> Vec<PathBuf> {
+    pub(super) fn target_profile_dirs() -> Vec<PathBuf> {
         let home = Self::home();
         let profiles = home.join("profiles");
         let mut out = Vec::new();
@@ -94,12 +94,12 @@ impl DshInjector {
         dir.join("cordis.patch.yml")
     }
 
-    fn cred_path() -> PathBuf {
+    pub(super) fn cred_path() -> PathBuf {
         Self::home().join(".credentials.yaml")
     }
 }
 
-fn env_var_name(id: &str) -> String {
+pub(super) fn env_var_name(id: &str) -> String {
     let mut s: String = id
         .chars()
         .map(|c| {

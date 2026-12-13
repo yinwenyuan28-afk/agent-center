@@ -601,6 +601,10 @@ function mockCharts(rows: UsageRow[]): UsageCharts {
   };
 }
 
+/** 预览环境单独保存首选项，便于切换页面和刷新后验证，不访问用户配置。 */
+const mockPreferenceKey = 'agentcenter.mock.providerImportAgent';
+const mockSources = [['zcode', 'ZCode'], ['pi', 'pi'], ['opencode', 'opencode']];
+
 /** 假后端的总入口，按命令名分发。 */
 export async function handle(command: string, args?: Record<string, unknown>): Promise<unknown> {
   // 模拟真实 IPC 的往返延迟，让加载态在开发时也能被看到
@@ -950,6 +954,57 @@ export async function handle(command: string, args?: Record<string, unknown>): P
           keyTail: 'abcd',
         },
       ];
+
+    case 'provider_import_settings':
+      return { preferredAgent: localStorage.getItem(mockPreferenceKey) ?? 'zcode', agents: mockSources };
+    case 'set_provider_import_preference':
+      localStorage.setItem(mockPreferenceKey, String(args?.agent ?? ''));
+      return;
+    // 浏览器演示覆盖新增、补空、覆盖与多来源冲突，不访问本机配置。
+    case 'preview_provider_import': {
+      const preferred = localStorage.getItem(mockPreferenceKey) ?? 'zcode';
+      return {
+        revision: 'preview-' + preferred,
+        preferredLabel: mockSources.find(([id]) => id === preferred)?.[1] ?? '',
+        groups: [
+          {
+            id: 'command', name: 'CommandCode', baseUrl: 'https://api.commandcode.ai/provider/v1',
+            kind: 'Anthropic Messages', isNew: false,
+            rows: [
+              { action: 'key', label: 'API 密钥', model: '', current: '指纹 01020304', preferredId: null, options: [
+                { id: 0, value: '指纹 9bb12ac1', source: 'pi / command' },
+                { id: 1, value: '指纹 dfeef001', source: 'zcode / command' },
+              ] },
+              { action: 'protocol', label: 'pi 协议', model: '', current: 'Anthropic Messages', preferredId: null,
+                options: [{ id: 2, value: 'OpenAI Responses', source: 'pi / command' }] },
+              { action: 'field', label: '上下文长度', model: 'deepseek/deepseek-v4.1-flash', current: '',
+                preferredId: preferred === 'pi' ? 3 : preferred === 'zcode' ? 7 : null,
+                options: [{ id: 3, value: '1048576', source: 'pi / command' },
+                  { id: 7, value: '262144', source: 'zcode / command' }] },
+              { action: 'field', label: '输入类型', model: 'deepseek/deepseek-v4.1-flash', current: 'text',
+                preferredId: preferred === 'zcode' ? 8 : null,
+                options: [{ id: 8, value: 'text、image', source: 'zcode / command' }] },
+            ],
+          },
+          {
+            id: 'example', name: '示例服务', baseUrl: 'https://example.com/v1',
+            kind: 'OpenAI Chat Completions', isNew: true,
+            rows: [
+              { action: 'key', label: 'API 密钥', model: '', current: '', preferredId: null,
+                options: [{ id: 4, value: '指纹 12345678', source: 'opencode / example' }] },
+              { action: 'model', label: '新增模型', model: 'example-large', current: '', preferredId: null,
+                options: [{ id: 5, value: 'example-large', source: 'opencode / example' }] },
+              { action: 'field', label: '最大输出长度', model: 'example-large', current: '',
+                preferredId: preferred === 'opencode' ? 6 : null,
+                options: [{ id: 6, value: '8192', source: 'opencode / example' }] },
+            ],
+          },
+        ],
+        skipped: ['codex / example · 新增 Provider 需要明文 API 密钥'],
+      };
+    }
+    case 'apply_provider_import':
+      return (args?.ids as number[]).length;
 
     case 'backfill_models':
       return {
