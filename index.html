@@ -4,6 +4,24 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>agentcenter</title>
+    <!--
+      开机首帧底色：JS 跑起来挂载 Splash 之前，#app 是空的。
+      没有这段样式时这段时间露出的是浅色主题的白底（白屏闪一下），
+      这里把空状态涂成与 Splash 面板相同的深色，接上后看不出空档。
+      挂载后 #app 不再为空，这条规则自动失效，不影响浅色主题。
+      窗口还没加载到本页面的那一帧由 tauri.conf.json 的 backgroundColor 负责，
+      同样是 #0e0e10。
+    -->
+    <style>
+      html,
+      body,
+      #app {
+        height: 100%;
+      }
+      #app:empty {
+        background: #0e0e10;
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>

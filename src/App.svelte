@@ -15,6 +15,7 @@
   import Git from './pages/Git.svelte';
   import Settings from './pages/Settings.svelte';
   import TitleBar from './lib/components/TitleBar.svelte';
+  import Splash from './lib/components/Splash.svelte';
   import { ChevronRight } from '@lucide/svelte';
   import { isNative } from './lib/ipc';
   import { cn } from './lib/utils';
@@ -66,6 +67,12 @@
   ];
 
   let current = $state<Page>('mappings');
+
+  /**
+   * 开机动画是否显示。主界面先照常挂载（数据在其下加载），
+   * Splash 播完睁眼并上下分开退场后由它自己回调 onDone 摘掉。
+   */
+  let showSplash = $state(true);
 
   /** 哪些分组是展开的。Provider 默认展开，因为它是常用入口。 */
   let expanded = $state<Set<string>>(new Set(['providers']));
@@ -242,3 +249,8 @@
     </main>
   </div>
 </div>
+
+<!-- 开机动画：固定定位盖住整窗，播完后自己摘掉自己 -->
+{#if showSplash}
+  <Splash onDone={() => (showSplash = false)} />
+{/if}

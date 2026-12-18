@@ -6,6 +6,11 @@
 界面以黑、白、灰为主色；主按钮和焦点提示会跟随系统浅色或深色主题切换明暗。
 运行 `node scripts/make-icon.mjs` 会生成暖白正式图标；传入 `deepSea` 或 `green` 可生成对应配色预览。
 
+启动时先有一层深色遮罩（`src/lib/components/Splash.svelte`）：中央一只眼睛从闭合睁开，
+随后遮罩沿水平中线分成上下两半退场，露出主界面。点击任意处或按任意键可以跳过；
+系统开启「减少动效」时直接进入主界面。眼睛睁开约 2.15 秒、退场约 0.9 秒，
+秒数写在该文件开头的 `OPEN_MS` / `SPLIT_MS`，和样式里的动画延时要一起改。
+
 五个功能：
 
 | 功能              | 做什么                                             |
@@ -776,7 +781,7 @@ agentcenter/
 │       ├── mock.ts               浏览器预览的假后端
 │       ├── types.ts              共享类型，与 types.rs 对应
 │       ├── utils.ts              cn() 类名合并
-│       └── components/           Button / Badge / Table / Log / PageHead / TitleBar / CursorByok
+│       └── components/           Button / Badge / Table / Log / PageHead / TitleBar / CursorByok / Splash（开机动画遮罩）
 ├── scripts/                      开发脚本
 │   ├── build-release.mjs         停进程 → 构建前端 → 编译 release
 │   ├── free-port.mjs             释放被占的 5731 端口
