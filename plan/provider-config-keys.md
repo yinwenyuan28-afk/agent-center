@@ -118,9 +118,11 @@ CC Switch 把 `settings.json` 的键分成三类：关键字段、供应商独�
 
 ### 本地协议转换
 
-**只看协议，不看模型名。** 协议不是 Anthropic 时，`ANTHROPIC_BASE_URL` 改成 `http://127.0.0.1:15722`，窗口开着时把 `/v1/messages` 翻成上游的 Chat Completions 或 Responses，再把回复翻回来。
+**决定要不要转换只看协议；转换层内部先翻译模型名，再按真实模型名选上游路径。** 协议不是 Anthropic 时，`ANTHROPIC_BASE_URL` 改成 `http://127.0.0.1:15722`，窗口开着时把 `/v1/messages` 翻成上游的 Chat Completions 或 Responses，再把回复翻回来。转发前先按桥接文件里的 `model_map` 把稳定别名换成上游真实模型 id，路由判断用换完的名字。
 
 改成只看协议是这一轮的重要修正。早期实现还会把「模型 id 不是 `claude-` 开头」当成需要转换，但那是错的：MiniMax 的 `api.minimax.cn/anthropic`、CommandCode 的 `/provider/v1` 都是 Anthropic 兼容端点，模型名是厂商自己的，直连 `/v1/messages` 完全正常；按模型名判断会把它们错误地翻成 `/chat/completions`，直接 404。
+
+例外是代理别名：`claude-opus-5` 不是上游的模型名，是我们写进 `settings.json` 让 Claude Code 查自己模型表的占位名。转换层若按别名路由、把它原样发去上游，上游会拿它当真实的 Claude 模型查套餐权益，报 `403 MODEL_NOT_IN_PLAN`（2026-12-18 在 CommandCode 上实际踩到：同令牌发 `deepseek/deepseek-v4.1-flash` 返回 200，发别名返回 403）。所以注入器写桥接文件时要把已经解析好的三档映射一并写进 `model_map`，转换层在独立进程里只看这个文件。
 
 ### 代理模式的模型别名
 
@@ -136,7 +138,7 @@ CC Switch 把 `settings.json` 的键分成三类：关键字段、供应商独�
 
 `_MODEL_NAME` 仍写上游真实模型的展示名，`/model` 菜单里能看出是哪家的哪个模型。
 
-窗口开着时转换生效；窗口关掉后转换停止。上游地址写在 `~/.agents/claude-bridge.json`，密钥仍然只放在 `ANTHROPIC_AUTH_TOKEN`。
+窗口开着时转换生效；窗口关掉后转换停止。上游地址写在 `~/.agents/claude-bridge.json`，密钥仍然只放在 `ANTHROPIC_AUTH_TOKEN`。桥接文件同时带 `model_map`（四档，值是注入器按母版映射或模型下标解析出的真实模型 id），转换层按档把别名换成真实模型名后再选路径；母版一条模型都没有时不写这个键，旧行为不变。
 
 ### 取消分配
 

@@ -39,9 +39,12 @@
 //!
 //! 直接写上游真实模型名（如 `deepseek/deepseek-v4.1-flash`）也能用，
 //! 但 Claude Code 会按未知模型给它 200K 窗口、关掉思考参数。稳定别名
-//! 让 Claude Code 按自己认识的模型表处理，转换层再做真实映射。
+//! 让 Claude Code 按自己认识的模型表处理，转换层再做真实映射。映射在
+//! 写桥接文件时就解析成真实模型 id 一并记下（见 `resolved_claude_model_map`），
+//! 因为转换层在独立进程里运行、只看桥接文件；不带映射时别名会被原样
+//! 发去上游，上游拿它查真实 Claude 套餐权益而报 403。
 
-use super::model::{DiffAction, DiffLine, FilePlan, ModelSpec, Provider};
+use super::model::{ClaudeModelMap, DiffAction, DiffLine, FilePlan, ModelSpec, Provider};
 use super::safe_write::hash_file;
 use super::Injector;
 use crate::config::contract_tilde;
@@ -405,8 +408,12 @@ impl Injector for ClaudeInjector {
         if use_bridge {
             let bridge_path = super::claude_bridge::config_path();
             let bridge_pre = hash_file(&bridge_path)?;
-            let bridge_content =
-                super::claude_bridge::bridge_file_content(&p.base_url, p.kind_for("claude"));
+            let resolved_map = resolved_claude_model_map(p);
+            let bridge_content = super::claude_bridge::bridge_file_content(
+                &p.base_url,
+                p.kind_for("claude"),
+                &resolved_map,
+            );
             let bridge_changed = std::fs::read_to_string(&bridge_path).ok().as_deref()
                 != Some(bridge_content.as_str());
             plans.push(FilePlan {
@@ -416,7 +423,12 @@ impl Injector for ClaudeInjector {
                 pre_hash: bridge_pre,
                 post_hash: String::new(),
                 changed: bridge_changed,
-                summary: vec!["记下转换上游。agentcenter 窗口开着时 Claude 走这里".into()],
+                summary: vec![if resolved_map.is_empty() {
+                    "记下转换上游。agentcenter 窗口开着时 Claude 走这里".into()
+                } else {
+                    "记下转换上游和档位模型映射，窗口开着时桥接先把 claude-* 别名换成真实模型名再转发"
+                        .into()
+                }],
             });
         }
         Ok(plans)
@@ -473,6 +485,43 @@ fn clear_floor(root: &mut Map<String, Value>) {
         for key in doomed {
             env.remove(&key);
         }
+    }
+}
+
+/// 把母版档位映射解析成四档各自最终用的真实模型 id。
+///
+/// 参数：`p` 是当前分配给 Claude 的 provider（母版里勾了 `claude` 的那一家）。
+///
+/// 返回值：四档都填好的映射；provider 一条模型都没有时返回全空映射。
+/// 母版写了 `claude_model_map` 就用写的，没写的档位按注入器一贯的下标
+/// 回退（Opus/默认取第 1 个、Sonnet 第 2 个、Haiku 第 3 个，超出用最后一个）。
+///
+/// 设计意图：三档的解析规则只活在注入器里，而桥接（`claude_bridge`）在
+/// 独立进程里运行、只能看桥接文件。所以这里在写入桥接文件时就把解析
+/// 结果一并算好带过去，转换层照着把稳定别名换成真实模型名即可，不用
+/// 再实现一套回退规则。回退下标必须与下方模型档位那段（`slots`）一致，
+/// 改一边要改另一边。
+fn resolved_claude_model_map(p: &Provider) -> ClaudeModelMap {
+    if p.models.is_empty() {
+        return ClaudeModelMap::default();
+    }
+    let pick = |i: usize| -> &ModelSpec {
+        if i < p.models.len() {
+            &p.models[i]
+        } else {
+            p.models.last().unwrap()
+        }
+    };
+    let resolve = |want: Option<&String>, fallback: usize| -> &ModelSpec {
+        want.and_then(|id| p.find_model(id))
+            .unwrap_or_else(|| pick(fallback))
+    };
+    let map = &p.claude_model_map;
+    ClaudeModelMap {
+        opus: Some(resolve(map.opus.as_ref(), 0).id.clone()),
+        sonnet: Some(resolve(map.sonnet.as_ref(), 1).id.clone()),
+        haiku: Some(resolve(map.haiku.as_ref(), 2).id.clone()),
+        default_model: Some(resolve(map.default_model.as_ref(), 0).id.clone()),
     }
 }
 

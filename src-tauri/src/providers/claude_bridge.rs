@@ -1,13 +1,21 @@
 //! Claude Code 只说 Anthropic Messages。上游是 OpenAI Chat / Responses 时，
 //! 本地听 `127.0.0.1:15722`，把 `/v1/messages` 翻成上游的协议再翻回来。
 //!
-//! 模型 id 去掉厂商前缀后以 `claude-` 开头的，认为上游提供 `/messages`，原样转发。
-//! 其余走转换：母版协议是 OpenAI Responses 就翻成 `/responses`，其余翻成 `/chat/completions`。
+//! 转发前先翻译模型名：代理模式下注入器写进 `settings.json` 的是稳定别名
+//! （`claude-opus-5` / `claude-sonnet-5` / `claude-haiku-5-5`，见 `claude.rs` 的
+//! `PROXY_ALIASES`），别名只是让 Claude Code 按它认识的模型表算窗口和思考参数，
+//! 不是上游真有这个模型。桥接按桥接文件里的档位映射把别名换成上游真实模型 id
+//! 之后再决定走哪条路径。不翻译就原样转发时，上游会拿别名当真实的 Claude 模型
+//! 查套餐权益，直接报 `403 MODEL_NOT_IN_PLAN`。
+//!
+//! 模型 id 去掉厂商前缀后以 `claude-` 开头的（翻译后的真实模型也算），认为
+//! 上游提供 `/messages`，原样转发；其余走转换：母版协议是 OpenAI Responses
+//! 就翻成 `/responses`，其余翻成 `/chat/completions`。
 //!
 //! 转换只在 agentcenter 窗口开着时生效。密钥不写进这个文件，
 //! Claude Code 用 `ANTHROPIC_AUTH_TOKEN` 带过来，这里原样交给上游。
 
-use super::model::ProviderKind;
+use super::model::{ClaudeModelMap, ProviderKind};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -55,12 +63,34 @@ pub fn needs_bridge(kind: ProviderKind, _model_ids: &[String]) -> bool {
     !matches!(kind, ProviderKind::Anthropic)
 }
 
-pub fn bridge_file_content(upstream: &str, kind: ProviderKind) -> String {
-    let mut s = serde_json::to_string_pretty(&json!({
+/// 生成桥接文件 `~/.agents/claude-bridge.json` 的内容。
+///
+/// 参数：
+/// - `upstream`：上游端点地址（母版的 `base_url`）。
+/// - `kind`：该 provider 对 Claude 使用的上游协议。
+/// - `model_map`：注入器已经解析好的档位映射（每档填最终的真实模型 id，
+///   母版没写映射时按模型下标回退也在这里算完）。
+///
+/// 返回值：带换行结尾的 JSON 文本。`model_map` 全空时不写这个键，
+/// 保持与旧版桥接文件同样的形状，老的读取方不受影响。
+///
+/// 设计意图：桥接在独立进程里（界面进程或 `bridge run` 子进程）运行，
+/// 看不到母版，只能看这个文件。档位映射必须在写入时一并记下，
+/// 转换层才能在转发前把 `claude.rs` 写入的稳定别名换成真实模型名。
+pub fn bridge_file_content(upstream: &str, kind: ProviderKind, model_map: &ClaudeModelMap) -> String {
+    let mut value = json!({
         "upstream": upstream,
         "kind": kind.as_str(),
-    }))
-    .unwrap_or_else(|_| "{}".to_string());
+    });
+    if !model_map.is_empty() {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "model_map".to_string(),
+                serde_json::to_value(model_map).unwrap_or(Value::Null),
+            );
+        }
+    }
+    let mut s = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
     s.push('\n');
     s
 }
@@ -363,7 +393,13 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         }
     };
     let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or("");
-    let route = route_for(model, &cfg.kind);
+    // 先把稳定别名（如 claude-opus-5）换成母版映射的上游真实模型名，再按
+    // 真实模型名决定上游路径。顺序不能反：别名长着 claude- 的样子，
+    // 先路由会误判成「上游原生支持 Messages」并把别名原样发去上游查套餐。
+    // 回复组装仍用客户端发来的 `model`（别名），让 Claude Code 按自己
+    // 认识的模型名看待这次回复。
+    let upstream_model = translate_model(model, &cfg.model_map);
+    let route = route_for(&upstream_model, &cfg.kind);
     if route == Route::Unsupported {
         return write_json(
             &mut stream,
@@ -380,10 +416,25 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     let key = incoming_key(&req.headers);
     let url = upstream_url(&cfg.upstream, route.path());
     let stream_mode = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    // 只有模型名真正被翻译过时才改请求体，免得动到不相关的字段顺序与内容。
+    let effective_payload;
+    let effective_ref = if upstream_model != model {
+        let mut cloned = payload.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.insert(
+                "model".to_string(),
+                Value::String(upstream_model.clone()),
+            );
+        }
+        effective_payload = cloned;
+        &effective_payload
+    } else {
+        &payload
+    };
     let outbound = match route {
-        Route::Messages => payload.clone(),
-        Route::Chat => to_chat_body(&payload),
-        Route::Responses => to_responses_body(&payload),
+        Route::Messages => effective_ref.clone(),
+        Route::Chat => to_chat_body(effective_ref),
+        Route::Responses => to_responses_body(effective_ref),
         Route::Unsupported => unreachable!(),
     };
     let agent = ureq::AgentBuilder::new()
@@ -488,7 +539,7 @@ fn forward_ok(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
     Messages,
     Chat,
@@ -504,6 +555,44 @@ impl Route {
             Route::Responses => "responses",
             Route::Unsupported => "messages",
         }
+    }
+}
+
+/// 把请求里的模型名按档位映射换成上游真实模型 id。
+///
+/// 参数：
+/// - `model`：Claude Code 发来的模型名。代理模式下是注入器写入的稳定别名
+///   （`claude-opus-5` / `claude-sonnet-5` / `claude-haiku-5-5`）。
+/// - `map`：桥接文件里记下的档位映射，四档都已在写入时解析成真实模型 id。
+///
+/// 返回值：翻译后的模型名；映射里没有对应档位时原样返回。
+///
+/// 设计意图：档位按去掉厂商前缀（最后一个 `/` 或 `:` 之后）再判断，
+/// 这样 `anthropic/claude-opus-5` 这类写法也能进 Opus 档；不在三档里
+/// 的其它 `claude-*`（如小快模型用的 Haiku 之外的写法、未来新增档位）
+/// 回退到默认档。非 `claude-*` 的名字不是别名，原样放行（用户手写的
+/// 真实模型名，如 `deepseek/deepseek-v4.1-flash`）。
+fn translate_model(model: &str, map: &ClaudeModelMap) -> String {
+    let bare = model
+        .rsplit(|c| c == '/' || c == ':')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    let mapped = if bare.starts_with("claude-opus") {
+        map.opus.as_deref()
+    } else if bare.starts_with("claude-sonnet") {
+        map.sonnet.as_deref()
+    } else if bare.starts_with("claude-haiku") {
+        map.haiku.as_deref()
+    } else if bare.starts_with("claude-") {
+        map.default_model.as_deref()
+    } else {
+        None
+    };
+    match mapped {
+        Some(id) if !id.trim().is_empty() => id.to_string(),
+        _ => model.to_string(),
     }
 }
 
@@ -535,6 +624,11 @@ pub fn upstream_url(base: &str, route: &str) -> String {
 struct BridgeFile {
     upstream: String,
     kind: String,
+    /// 档位别名到上游真实模型 id 的映射，写入时已经解析好（见
+    /// `bridge_file_content`）。旧版桥接文件没有这个键，缺失时按空映射
+    /// 处理：别名原样转发，与旧行为一致，不会因为升级桥接文件就突然断掉。
+    #[serde(default)]
+    model_map: ClaudeModelMap,
 }
 
 fn read_bridge_file() -> Result<BridgeFile, String> {
@@ -1358,6 +1452,105 @@ mod tests {
         ));
         assert!(needs_bridge(ProviderKind::OpenaiChat, &[]));
         assert!(needs_bridge(ProviderKind::OpenaiResponses, &[]));
+    }
+
+    /// 档位别名要按母版映射换成真实模型名，否则别名原样发去上游，
+    /// 上游会拿它当真实的 Claude 模型查套餐，报 MODEL_NOT_IN_PLAN。
+    #[test]
+    fn tier_aliases_translate_to_mapped_models() {
+        let map = ClaudeModelMap {
+            opus: Some("deepseek/deepseek-v4.1-flash".into()),
+            sonnet: Some("xiaomi/mimo-v2.5".into()),
+            haiku: Some("meta/muse-spark-1.3-contributor".into()),
+            default_model: Some("deepseek/deepseek-v4.1-flash".into()),
+        };
+        assert_eq!(
+            translate_model("claude-opus-5", &map),
+            "deepseek/deepseek-v4.1-flash"
+        );
+        assert_eq!(translate_model("claude-sonnet-5", &map), "xiaomi/mimo-v2.5");
+        assert_eq!(
+            translate_model("claude-haiku-5-5", &map),
+            "meta/muse-spark-1.3-contributor"
+        );
+        // 带厂商前缀的别名同样进对应档位。
+        assert_eq!(
+            translate_model("anthropic/claude-opus-5", &map),
+            "deepseek/deepseek-v4.1-flash"
+        );
+        // 三档之外的 claude-* 回退到默认档。
+        assert_eq!(
+            translate_model("claude-fable-5", &map),
+            "deepseek/deepseek-v4.1-flash"
+        );
+        // 非 claude- 的真实模型名原样放行。
+        assert_eq!(
+            translate_model("deepseek/deepseek-v4.1-flash", &map),
+            "deepseek/deepseek-v4.1-flash"
+        );
+        // 空映射（旧桥接文件）时别名原样返回，保持旧行为。
+        assert_eq!(
+            translate_model("claude-opus-5", &ClaudeModelMap::default()),
+            "claude-opus-5"
+        );
+    }
+
+    /// 路由必须按翻译后的真实模型名决定，别名本身长着 claude- 的样子，
+    /// 直接拿别名路由会误走 Messages 原样转发。
+    #[test]
+    fn route_uses_translated_model() {
+        let map = ClaudeModelMap {
+            opus: Some("deepseek/deepseek-v4.1-flash".into()),
+            sonnet: None,
+            haiku: None,
+            default_model: Some("deepseek/deepseek-v4.1-flash".into()),
+        };
+        let translated = translate_model("claude-opus-5", &map);
+        assert_eq!(route_for(&translated, "openai-responses"), Route::Responses);
+        // 映射值本身就是真实 Claude 模型（网关托管原生模型）时仍走 Messages。
+        let native_map = ClaudeModelMap {
+            opus: Some("anthropic/claude-opus-5".into()),
+            sonnet: None,
+            haiku: None,
+            default_model: None,
+        };
+        let native = translate_model("claude-opus-5", &native_map);
+        assert_eq!(route_for(&native, "openai-responses"), Route::Messages);
+    }
+
+    /// 桥接文件要把映射带过去：转换层在独立进程里只能看这个文件。
+    /// 映射全空时不写 model_map 键，与旧版形状一致。
+    #[test]
+    fn bridge_file_carries_model_map() {
+        let map = ClaudeModelMap {
+            opus: Some("deepseek/deepseek-v4.1-flash".into()),
+            sonnet: None,
+            haiku: None,
+            default_model: Some("deepseek/deepseek-v4.1-flash".into()),
+        };
+        let text = bridge_file_content(
+            "https://api.commandcode.ai/provider/v1",
+            ProviderKind::OpenaiResponses,
+            &map,
+        );
+        let parsed: BridgeFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed.model_map.opus.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash")
+        );
+        assert_eq!(
+            parsed.model_map.default_model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash")
+        );
+
+        let empty = bridge_file_content(
+            "https://api.example.com",
+            ProviderKind::OpenaiChat,
+            &ClaudeModelMap::default(),
+        );
+        assert!(!empty.contains("model_map"));
+        let parsed_empty: BridgeFile = serde_json::from_str(&empty).unwrap();
+        assert!(parsed_empty.model_map.is_empty());
     }
 
     #[test]
