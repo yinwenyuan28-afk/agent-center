@@ -14,6 +14,7 @@ import type {
   CollectPlan,
   GitStatus,
   ManagedSkill,
+  McpImportPreview,
   Mapping,
   OrphanAction,
   OrphanSkill,
@@ -1367,6 +1368,7 @@ export async function handle(command: string, args?: Record<string, unknown>): P
           { agent: 'claude', path: '~/.claude.json', action: 'add', target: 'remote-example', detail: '新增 远程示例（https://example.com/mcp）' },
           { agent: 'cursor', path: '~/.cursor/mcp.json', action: 'add', target: 'remote-example', detail: '新增 远程示例（https://example.com/mcp）' },
           { agent: 'opencode', path: 'opencode.json · mcp.time', action: 'update', target: 'time', detail: '启用状态 启用 → 停用' },
+          { agent: 'zcode', path: 'zcode/cli/config.json · mcp.servers.context7', action: 'remove', target: 'context7', detail: '未分配给 zcode，应用时会移除或停用' },
         ],
         agentCount: 3,
         changedFiles: 3,
@@ -1433,6 +1435,13 @@ export async function handle(command: string, args?: Record<string, unknown>): P
             target: 'cmd /c npx -y @upstash/context7-mcp',
             enabled: true,
             assigned: ['claude', 'codex', 'pi', 'opencode'],
+            states: [
+              { agent: 'claude', state: 'synced', detail: '已生效' },
+              { agent: 'codex', state: 'synced', detail: '已生效' },
+              { agent: 'zcode', state: 'extra', detail: '配置里已启用但未分配，应用时会移除或停用' },
+              { agent: 'pi', state: 'synced', detail: '已生效' },
+              { agent: 'opencode', state: 'synced', detail: '已生效' },
+            ],
             note: '',
           },
           {
@@ -1442,6 +1451,10 @@ export async function handle(command: string, args?: Record<string, unknown>): P
             target: 'uvx mcp-server-fetch',
             enabled: true,
             assigned: ['claude', 'codex'],
+            states: [
+              { agent: 'claude', state: 'synced', detail: '已生效' },
+              { agent: 'codex', state: 'pending_add', detail: '待应用：配置里没有' },
+            ],
             note: '',
           },
           {
@@ -1451,6 +1464,7 @@ export async function handle(command: string, args?: Record<string, unknown>): P
             target: 'cmd /c playwright-mcp --headless',
             enabled: true,
             assigned: ['pi'],
+            states: [{ agent: 'pi', state: 'synced', detail: '已生效' }],
             note: '只在 pi 里用',
           },
           {
@@ -1460,6 +1474,10 @@ export async function handle(command: string, args?: Record<string, unknown>): P
             target: 'https://example.com/mcp',
             enabled: false,
             assigned: ['claude', 'cursor'],
+            states: [
+              { agent: 'claude', state: 'disabled', detail: '全局停用，该 agent 不保留条目' },
+              { agent: 'cursor', state: 'disabled', detail: '全局停用，该 agent 不保留条目' },
+            ],
             note: '带鉴权头的远程 MCP',
           },
         ],
@@ -1474,6 +1492,28 @@ export async function handle(command: string, args?: Record<string, unknown>): P
 
     case 'import_mcp_from_agents':
       return ok('已导入 4 个 server：context7, fetch, time, sequential-thinking');
+
+    case 'preview_mcp_import': {
+      const preview: McpImportPreview = {
+        revision: 'mock-mcp-import-v1',
+        added: ['deepseek · http http://127.0.0.1:8765/mcp · 分配 zcode'],
+        updated: [
+          'deepseek 连接配置以 zcode 为准（stdio C:\\Users\\leaf\\.deepseek-mcp\\deepseek-mcp.exe → http http://127.0.0.1:8765/mcp）',
+        ],
+        assigned: ['deepseek 分配加入 zcode'],
+        removed: ['fetch 移除分配 pi（当前配置里未启用）'],
+        conflicts: [],
+      };
+      return preview;
+    }
+
+    case 'apply_mcp_import':
+      if (args?.revision !== 'mock-mcp-import-v1') {
+        return { ok: false, exitCode: 1, output: '母版或 Agent 的 MCP 配置已变化，请重新预览后再确认' };
+      }
+      return ok(
+        '新增 1 个 server：deepseek\ndeepseek 连接配置以 zcode 为准（stdio → http）\ndeepseek 分配加入 zcode\nfetch 移除分配 pi（当前配置里未启用）',
+      );
 
     case 'inspect_credentials':
       // 数据照抄本机实测结果，但指纹和尾巴都是假的 ——

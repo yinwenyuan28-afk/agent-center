@@ -30,6 +30,22 @@ Provider 和 MCP 用同一套交互：默认只列清单，点某一行的「分
 Agent 使用的协议，逐项选择即可。
 预览用密钥指纹区分不同的密钥，指纹是根据密钥计算出的短标识。
 
+**MCP 从现有配置导入**。在「MCP」页点击「从现有配置导入」会先弹出预览弹窗，
+列出将要新增的 server、连接配置更新、同步分配（加入和移除失效分配）以及来源冲突；
+点击「确认导入」后才写入母版，取消或关闭弹窗不写入。
+它扫描各 agent 当前启用的 MCP server：池子里没有的直接新增；池子里已有的同名 server
+在来源连接配置一致时，更新母版的协议、命令、参数和地址；
+分配关系按真实配置同步——当前配置里启用的 agent 加入分配，配置文件存在但没启用该 server
+的 agent 从分配里移除。未安装或还没建配置文件的 agent 保留原分配，全局停用的 server
+也不清理分配。多个来源配置不一致时保留母版原值并列出冲突；新增 server 的多个来源不一致时
+采用首个来源并提示核对。只改母版，不改 agent 配置文件。编辑或新增 server 也在弹窗里完成。
+
+MCP 页每行和展开后的 agent 卡片下方会同时显示母版分配与实际配置状态：
+「已生效」「待应用 · 配置里没有 / 内容不同」「配置里已启用，未分配（应用时会移除或停用）」
+「全局停用」。行上的「待应用到 N 处」统计应用时会变化的格子；
+「配置里另有 N 个 agent」提示配置里启用着、但母版还没分配的条目。
+状态来自每次加载或刷新时的只读扫描，不是文件监听。
+
 侧栏的「设置」包含「Provider 模型参数导入」和「Claude & Codex」两个分区。
 后者可调整 Claude Code 首次引导、Codex 登录方式和连接参数。更改会直接写入对应工具的本地配置。
 
@@ -202,7 +218,7 @@ agentcenter mcp add <id> --command npx --args "-y,pkg" --agents claude,codex
 agentcenter mcp remove <id>
 agentcenter mcp assign <id> --agents claude,pi
 agentcenter mcp matrix               # 每条 server 分配给哪些 agent
-agentcenter mcp import               # 从各 agent 现有配置导入
+agentcenter mcp import               # 从各 agent 现有配置同步母版（定义、分配加入与失效分配移除）
 agentcenter mcp diff / sync [--dry-run]
 
 agentcenter bridge status            # Claude 协议转换端口（127.0.0.1:15722）状态

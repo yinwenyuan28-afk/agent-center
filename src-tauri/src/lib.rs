@@ -100,6 +100,8 @@ pub fn run_gui() {
             commands::set_mcp_assignment,
             commands::set_mcp_row,
             commands::import_mcp_from_agents,
+            commands::preview_mcp_import,
+            commands::apply_mcp_import,
             commands::usage_report,
             commands::set_usage_enabled,
         ])

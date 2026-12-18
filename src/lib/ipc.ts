@@ -22,6 +22,7 @@ import type {
   ManagedSkill,
   Mapping,
   McpDiffReportView,
+  McpImportPreview,
   McpMatrix,
   McpServerView,
   McpSyncReportView,
@@ -484,8 +485,12 @@ export const setMcpAssignment = (serverId: string, agent: string, on: boolean) =
 export const setMcpRow = (serverId: string, agents: string[]) =>
   call<RunResult>('set_mcp_row', { serverId, agents });
 
-/** 从各 agent 现有配置导入 server 到池子。 */
-export const importMcpFromAgents = () => call<RunResult>('import_mcp_from_agents');
+/** 预览从各 agent 现有配置导入 MCP server 的改动。只读。 */
+export const previewMcpImport = () => call<McpImportPreview>('preview_mcp_import');
+
+/** 按预览版本确认导入 MCP server；版本过期时后端会拒绝。 */
+export const applyMcpImport = (revision: string) =>
+  call<RunResult>('apply_mcp_import', { revision });
 
 // ---- token 用量统计 ----
 

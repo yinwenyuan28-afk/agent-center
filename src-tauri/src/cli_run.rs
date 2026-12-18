@@ -900,6 +900,7 @@ fn run_mcp(cmd: crate::cli::McpCmd) -> i32 {
                 }
                 let mark = match l.action.as_str() {
                     "add" => "  + ",
+                    "remove" => "  - ",
                     "update" => "  ~ ",
                     _ => "  = ",
                 };
@@ -1095,12 +1096,8 @@ fn run_mcp(cmd: crate::cli::McpCmd) -> i32 {
         },
 
         McpCmd::Import => match crate::mcp::matrix::import_from_agents() {
-            Ok(added) => {
-                if added.is_empty() {
-                    println!("没有新的 server 可导入");
-                } else {
-                    println!("已导入 {} 个 server：{}", added.len(), added.join(", "));
-                }
+            Ok(report) => {
+                println!("{}", report.summary());
                 0
             }
             Err(e) => {

@@ -1347,17 +1347,22 @@ pub fn set_mcp_row(server_id: String, agents: Vec<String>) -> Result<RunResult, 
 #[tauri::command]
 pub fn import_mcp_from_agents() -> Result<RunResult, String> {
     match crate::mcp::matrix::import_from_agents() {
-        Ok(added) => {
-            if added.is_empty() {
-                Ok(RunResult::success("没有新的 server 可导入"))
-            } else {
-                Ok(RunResult::success(format!(
-                    "已导入 {} 个 server：{}",
-                    added.len(),
-                    added.join(", ")
-                )))
-            }
-        }
+        Ok(report) => Ok(RunResult::success(report.summary())),
+        Err(e) => Ok(RunResult::failure(1, e.to_string())),
+    }
+}
+
+/// 预览从各 agent 现有配置导入 MCP server 的改动，不写盘。
+#[tauri::command]
+pub fn preview_mcp_import() -> Result<crate::types::McpImportPreview, String> {
+    crate::mcp::matrix::preview_import().map_err(|e| e.to_string())
+}
+
+/// 按预览版本确认导入 MCP server。版本过期时拒绝并返回说明。
+#[tauri::command]
+pub fn apply_mcp_import(revision: String) -> Result<RunResult, String> {
+    match crate::mcp::matrix::apply_import(&revision) {
+        Ok(report) => Ok(RunResult::success(report.summary())),
         Err(e) => Ok(RunResult::failure(1, e.to_string())),
     }
 }

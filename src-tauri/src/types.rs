@@ -941,6 +941,24 @@ pub struct McpSyncReportView {
     pub log: Vec<String>,
 }
 
+/// MCP 导入预览。确认前只读扫描，展示将要写入母版的变更。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpImportPreview {
+    /// 预览版本。确认时原样回传；母版或扫描结果变化则拒绝写入
+    pub revision: String,
+    /// 新增 server 的摘要行
+    pub added: Vec<String>,
+    /// 连接配置更新摘要行
+    pub updated: Vec<String>,
+    /// 分配合并摘要行
+    pub assigned: Vec<String>,
+    /// 当前配置里已不存在、需要从母版移除的分配说明
+    pub removed: Vec<String>,
+    /// 多来源配置不一致、不会自动覆盖的提示
+    pub conflicts: Vec<String>,
+}
+
 // ---- MCP 分配矩阵 ----
 
 /// 矩阵的一列：一个 agent。
@@ -964,6 +982,25 @@ pub struct AgentColumn {
     pub supported_kinds: Vec<String>,
 }
 
+/// 矩阵的一格：某个 server 在某个 agent 上的实际状态。
+///
+/// 由后端用和 diff 相同的比对逻辑算出来：
+/// - `synced`：母版已分配，配置里存在且内容一致
+/// - `pending_add`：母版已分配，配置里还没有
+/// - `pending_update`：母版已分配，配置里的协议/命令/参数/URL/启用状态不同
+/// - `extra`：母版未分配，但该 agent 配置里实际启用了
+/// - `disabled`：全局停用且该 agent 不保留停用条目
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCellState {
+    /// agent id
+    pub agent: String,
+    /// 状态码：synced / pending_add / pending_update / extra / disabled
+    pub state: String,
+    /// 给人看的说明，例如具体哪些字段不同
+    pub detail: String,
+}
+
 /// 矩阵的一行：一个 MCP server 及其在各 agent 的分配。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -977,6 +1014,8 @@ pub struct MatrixRow {
     pub enabled: bool,
     /// 已分配给哪些 agent
     pub assigned: Vec<String>,
+    /// 每个 agent 格子的实际状态；未分配且配置里也没有的格子不列出
+    pub states: Vec<McpCellState>,
     pub note: String,
 }
 

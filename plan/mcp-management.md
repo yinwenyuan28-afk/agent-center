@@ -624,6 +624,38 @@ CC Switch 选的是后者。**我们也应该选后者**：母版只表达「连
 
 ## 实施记录
 
+### 2026-12-16 修复同名 server 导入被忽略
+
+`matrix::import_from_agents` 原先只把「池子里没有的 id」当作导入结果：
+池子里已有同名 server 时只合并分配关系，却在 `added` 为空时不保存；
+而且连接配置不同也不更新，界面只显示「没有新的 server 可导入」。
+结果是在 ZCode 里把 `deepseek` 从 stdio 改成 HTTP 后，导入完全看不到变化。
+
+现在的规则（`import_from_scans` 纯函数，`matrix.rs` 单测覆盖）：
+
+- 已有同名 server 始终合并 agent 分配，分配变化也算改动，会写回母版
+- 所有来源连接配置一致且与母版不同：更新协议、命令、参数、地址
+- 多个来源配置不一致：保留母版原值，日志列出冲突，不任选一份覆盖
+- 比较 stdio 命令前先还原 Windows `cmd /c` 包装，和 diff 用同一判等
+- 配置文件存在的 agent 当前没有启用该 server 时，从母版分配里移除并记入 `removed`；
+  未安装或配置文件不存在的 agent 保留原分配；全局停用的 server 不清分配
+
+界面「从现有配置导入」按钮改为先弹出预览弹窗：调用 `preview_mcp_import` 只读扫描，
+列出新增、连接配置更新、分配加入、失效分配移除和冲突；只有点击「确认导入」才调用
+`apply_mcp_import` 提交预览版本并写入母版。预览版本同时覆盖母版文件 hash 和扫描结果，
+期间任一边变化会要求重新预览，避免写入用户没看过的改动。编辑和新增 server 的表单也改为弹窗。
+
+同一轮还把 MCP 页的「是否启用」改成同时显示母版意图与真实配置：
+
+- `MatrixRow` 增加 `states`（`McpCellState` 数组），由 `diff::classify` 复用 diff 的
+  比对逻辑算出 `synced / pending_add / pending_update / extra / disabled`，前端不再单独调
+  `diff_mcp`，矩阵和状态共用一次扫描
+- 修正 `diff::compare`：池子里存在但未分配给某 agent、而 agent 配置里启用着的条目，
+  以前记为「母版未声明，保持原样不动」，但应用时 `prune_unassigned` 会删除/停用它；
+  现在记为 `remove` 并计入「待应用」和 `changed_files`
+- 页面卡片下方显示「已生效 / 待应用 / 配置里已启用但未分配」等实际状态；
+  `extra` 格子用警示色并显示行级「配置里另有 N 个 agent」徽标
+
 ### 2026-11-10 第一版
 
 最初做成「同步」——把母版 server 全量推给声明的 agent。改成**分配矩阵**：所有 server 在一个池子里，每个 agent 独立勾选。

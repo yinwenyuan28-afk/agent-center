@@ -2,12 +2,15 @@
   /**
    * MCP 管理页。
    *
-   * 默认只展示 server 列表，每行末尾用小标签表示已分配到哪些 agent。
+  * 默认只展示 server 列表，每行末尾用小标签表示已分配到哪些 agent。
    * 点某一行的「分配」才展开该 server 的 agent 选择面板——
    * 不做成常驻矩阵，避免满屏勾选框。
    *
    * 分配面板用卡片式按钮代替 checkbox：点整块切换，选中是实心高亮 + 对勾。
    * 比小方框更容易点，视觉上也更像「选人」而不是「填表」。
+   *
+   * 卡片下方的状态来自后端扫描各 agent 实际配置，区分「已生效」「待应用」
+   * 和「配置里已启用但未分配」，避免把母版分配当成已写入的状态。
    */
   import { onMount } from 'svelte';
   import {
@@ -25,30 +28,22 @@
   } from '@lucide/svelte';
   import {
     deleteMcpServer,
-    diffMcp,
-    importMcpFromAgents,
     listMcpServers,
     mcpMatrix,
     saveMcpServer,
     setMcpRow,
     syncMcp,
   } from '../lib/ipc';
-  import type { McpDiffReportView, McpMatrix, McpServerView } from '../lib/types';
+  import type { McpCellState, McpMatrix, McpServerView } from '../lib/types';
   import PageHead from '../lib/components/PageHead.svelte';
   import Button from '../lib/components/Button.svelte';
   import Badge from '../lib/components/Badge.svelte';
   import Tip from '../lib/components/Tip.svelte';
   import Log from '../lib/components/Log.svelte';
+  import McpImportDialog from '../lib/components/McpImportDialog.svelte';
 
   let matrix = $state<McpMatrix | null>(null);
   let servers = $state<McpServerView[]>([]);
-  /**
-   * 母版与各 agent 实际配置的差异。
-   *
-   * 界面上的勾选只代表母版分配；用它才能显示「已分配但还没写进配置文件」
-   * 的条目，避免把母版状态当成已生效状态。
-   */
-  let diff = $state<McpDiffReportView | null>(null);
   let loading = $state(true);
   let busy = $state(false);
   let log = $state('');
@@ -56,7 +51,12 @@
   /** 当前展开分配面板的 server id。null 表示全部收起。 */
   let expanded = $state<string | null>(null);
 
-  // 编辑表单
+  /** 导入预览弹窗是否打开。 */
+  let importing = $state(false);
+
+  // 编辑弹窗
+  let editDialog: HTMLDialogElement;
+  let editError = $state('');
   let editing = $state<McpServerView | null>(null);
   let isNew = $state(false);
   let form = $state({
@@ -77,16 +77,11 @@
   async function load() {
     loading = true;
     try {
-      // 三个都只读：矩阵和列表来自母版，diff 来自各 agent 的实际配置。
-      // 一起加载才能在行上标出「待应用」。diff 失败不影响主列表。
-      const [m, s, d] = await Promise.all([
-        mcpMatrix(),
-        listMcpServers(),
-        diffMcp().catch(() => null),
-      ]);
+      // 矩阵行里已经带每个 agent 的实际状态（后端扫描一次算出），
+      // 不需要再单独调 diff。
+      const [m, s] = await Promise.all([mcpMatrix(), listMcpServers()]);
       matrix = m;
       servers = s;
-      diff = d;
     } catch (e) {
       log = `读取失败：${e instanceof Error ? e.message : String(e)}`;
     } finally {
@@ -94,17 +89,52 @@
     }
   }
 
-  /** 某个 server 有多少条「母版与配置不一致」的记录。0 表示已同步。 */
+  /** 某个 server 有多少处母版与当前配置不一致、应用时会改。 */
   function pendingFor(id: string): number {
-    return diff?.lines.filter((l) => l.target === id && l.action !== 'unchanged').length ?? 0;
+    const row = matrix?.rows.find((r) => r.id === id);
+    if (!row) return 0;
+    return row.states.filter(
+      (s) => s.state === 'pending_add' || s.state === 'pending_update' || s.state === 'extra',
+    ).length;
   }
 
-  /** 只重算 diff，不改母版。分配变化后调用。 */
-  async function refreshDiff() {
+  /** 某个 server 有多少个 agent 配置里已启用、但母版还没分配。 */
+  function extraFor(id: string): number {
+    const row = matrix?.rows.find((r) => r.id === id);
+    return row?.states.filter((s) => s.state === 'extra').length ?? 0;
+  }
+
+  /** 某格的实际状态；undefined 表示母版未分配且配置里也没有。 */
+  function stateOf(serverId: string, agent: string): McpCellState | undefined {
+    return matrix?.rows
+      .find((r) => r.id === serverId)
+      ?.states.find((s) => s.agent === agent);
+  }
+
+  /** 卡片第二行的短状态文案；完整原因放在 title 里。 */
+  function cellLabel(state?: McpCellState): string {
+    switch (state?.state) {
+      case 'synced':
+        return '已生效';
+      case 'pending_add':
+        return '待应用 · 配置里没有';
+      case 'pending_update':
+        return '待应用 · 内容不同';
+      case 'extra':
+        return '配置里已启用，未分配';
+      case 'disabled':
+        return '全局停用';
+      default:
+        return '';
+    }
+  }
+
+  /** 只重算矩阵和每格实际状态，不改母版。分配变化后调用。 */
+  async function refreshMatrix() {
     try {
-      diff = await diffMcp();
+      matrix = await mcpMatrix();
     } catch {
-      // 读不到就让标记留在上一次的结果，不打断操作
+      // 读不到就让状态留在上一次的结果，不打断操作
     }
   }
 
@@ -129,7 +159,7 @@
     try {
       const r = await setMcpRow(serverId, next);
       if (!r.ok) throw new Error(r.output);
-      await refreshDiff();
+      await refreshMatrix();
     } catch (e) {
       row.assigned = prev;
       servers = servers.map((s) => (s.id === serverId ? { ...s, agents: prev } : s));
@@ -154,7 +184,7 @@
     try {
       const r = await setMcpRow(serverId, next);
       if (!r.ok) throw new Error(r.output);
-      await refreshDiff();
+      await refreshMatrix();
     } catch (e) {
       row.assigned = prev;
       servers = servers.map((s) => (s.id === serverId ? { ...s, agents: prev } : s));
@@ -167,7 +197,7 @@
     try {
       const r = await syncMcp(false);
       log = r.log.join('\n');
-      await refreshDiff();
+      await refreshMatrix();
     } catch (e) {
       log = `应用失败：${e instanceof Error ? e.message : String(e)}`;
     } finally {
@@ -175,23 +205,26 @@
     }
   }
 
-  async function doImport() {
-    busy = true;
-    try {
-      const r = await importMcpFromAgents();
-      log = r.output;
-      await load();
-    } catch (e) {
-      log = `导入失败：${e instanceof Error ? e.message : String(e)}`;
-    } finally {
-      busy = false;
+  /** 打开导入预览弹窗；具体扫描与确认在弹窗组件内完成。 */
+  function openImport() {
+    importing = true;
+  }
+
+  /** 弹窗关闭回调。带输出表示导入成功，刷新页面数据并展示结果。 */
+  function closeImport(output?: string) {
+    importing = false;
+    if (output !== undefined) {
+      log = output;
+      void load();
     }
   }
 
-  // ---- 编辑表单 ----
+  // ---- 编辑弹窗 ----
   function startNew() {
+    if (editDialog?.open) editDialog.close();
     isNew = true;
     editing = null;
+    editError = '';
     form = {
       id: '',
       name: '',
@@ -206,13 +239,16 @@
       agents: '',
       note: '',
     };
+    editDialog?.showModal();
   }
 
   function startEdit(id: string) {
     const s = servers.find((x) => x.id === id);
     if (!s) return;
+    if (editDialog?.open) editDialog.close();
     isNew = false;
     editing = s;
+    editError = '';
     form = {
       id: s.id,
       name: s.name,
@@ -227,11 +263,15 @@
       agents: s.agents.join(', '),
       note: s.note,
     };
+    editDialog?.showModal();
   }
 
   function cancelEdit() {
+    if (busy) return;
+    if (editDialog?.open) editDialog.close();
     editing = null;
     isNew = false;
+    editError = '';
   }
 
   function parseKV(text: string): Record<string, string> {
@@ -246,16 +286,17 @@
   }
 
   async function submit() {
+    editError = '';
     if (!form.id.trim()) {
-      log = 'id 不能为空';
+      editError = 'id 不能为空';
       return;
     }
     if (form.transport === 'stdio' && !form.command.trim()) {
-      log = 'stdio 型必须填 command';
+      editError = 'stdio 型必须填 command';
       return;
     }
     if (form.transport !== 'stdio' && !form.url.trim()) {
-      log = '远程型必须填 url';
+      editError = '远程型必须填 url';
       return;
     }
     busy = true;
@@ -277,14 +318,17 @@
           .filter(Boolean),
         note: form.note.trim(),
       });
-      log = r.output;
-      if (r.ok) {
-        editing = null;
-        isNew = false;
-        await load();
+      if (!r.ok) {
+        editError = r.output;
+        return;
       }
+      log = r.output;
+      editing = null;
+      isNew = false;
+      if (editDialog?.open) editDialog.close();
+      await load();
     } catch (e) {
-      log = `保存失败：${e instanceof Error ? e.message : String(e)}`;
+      editError = `保存失败：${e instanceof Error ? e.message : String(e)}`;
     } finally {
       busy = false;
     }
@@ -314,7 +358,9 @@
 <PageHead title="MCP">
   所有 MCP server 放在一个池子里，点某一行的「分配」选择它要用在哪些 agent 上。
   <Tip label="改动什么时候生效" class="mt-1">
-    改动先写母版，点「应用到各 agent」才真正写入配置文件。取消勾选的会从该 agent 里移除。
+    勾选改的是母版分配；卡片下方是各 agent 当前配置文件里的实际状态（已生效 /
+    待应用 / 配置里已启用但未分配）。点「应用到各 agent」才真正写入配置文件，
+    取消勾选或配置里多出来的条目会在应用时移除或停用。
   </Tip>
 </PageHead>
 
@@ -323,7 +369,7 @@
     <Plus size={14} />
     新增 server
   </Button>
-  <Button onclick={doImport} disabled={busy}>
+  <Button onclick={openImport} disabled={busy}>
     <Download size={14} />
     从现有配置导入
   </Button>
@@ -338,14 +384,39 @@
   </Button>
 </div>
 
-<!-- 表单 -->
-{#if isNew || editing}
-  <div class="mb-4 rounded-[var(--radius-lg)] border border-[var(--color-accent)] bg-[var(--color-bg-subtle)] p-4">
-    <h2 class="mb-3 text-[14px] font-semibold">
-      {isNew ? '新增 MCP server' : `编辑 ${editing?.name}`}
-    </h2>
+<!-- 导入预览弹窗。确认后才写入母版。 -->
+{#if importing}
+  <McpImportDialog onClose={closeImport} />
+{/if}
 
-    <div class="grid grid-cols-2 gap-3">
+<!-- 编辑弹窗。点遮罩、取消或按 Esc 关闭，不自动保存。 -->
+<dialog
+  bind:this={editDialog}
+  aria-labelledby="mcp-edit-title"
+  oncancel={(e) => {
+    e.preventDefault();
+    cancelEdit();
+  }}
+  onclick={(e) => {
+    if (e.target === e.currentTarget) cancelEdit();
+  }}
+  class="m-auto w-[min(720px,94vw)] max-w-none rounded-[var(--radius-lg)] border border-[var(--color-border-strong)] bg-[var(--color-bg)] text-sm text-[var(--color-text)] shadow-lg backdrop:bg-black/40"
+>
+  {#if isNew || editing}
+    <div class="flex max-h-[min(820px,90vh)] flex-col">
+      <header class="border-b border-[var(--color-border)] px-5 py-4">
+        <h2 id="mcp-edit-title" class="text-[15px] font-semibold">
+          {isNew ? '新增 MCP server' : `编辑 ${editing?.name}`}
+        </h2>
+        {#if !isNew}
+          <p class="mt-1 text-[12px] text-[var(--color-text-muted)]">
+            只改母版里的这一条，已有的分配不会被清掉。
+          </p>
+        {/if}
+      </header>
+
+      <div class="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div class="grid grid-cols-2 gap-3">
       <label class="block">
         <span class="mb-1 block text-[11px] text-[var(--color-text-muted)]">标识 id</span>
         <input
@@ -453,16 +524,21 @@
           bind:value={form.note}
         />
       </label>
-    </div>
+        </div>
+        {#if editError}
+          <p role="alert" class="mt-3 text-[12px] text-[var(--color-danger)]">{editError}</p>
+        {/if}
+      </div>
 
-    <div class="mt-3 flex gap-2">
-      <Button variant="primary" onclick={submit} disabled={busy}>
-        {busy ? '保存中…' : '保存'}
-      </Button>
-      <Button variant="ghost" onclick={cancelEdit} disabled={busy}>取消</Button>
+      <footer class="flex justify-end gap-2 border-t border-[var(--color-border)] px-5 py-3">
+        <Button variant="ghost" onclick={cancelEdit} disabled={busy}>取消</Button>
+        <Button variant="primary" onclick={submit} disabled={busy}>
+          {busy ? '保存中…' : '保存'}
+        </Button>
+      </footer>
     </div>
-  </div>
-{/if}
+  {/if}
+</dialog>
 
 <!-- server 列表 -->
 {#if loading}
@@ -522,7 +598,20 @@
                 <Badge tone="warn">全局停用</Badge>
               {/if}
               {#if pendingFor(row.id) > 0}
-                <Badge tone="info">待应用到 {pendingFor(row.id)} 处</Badge>
+                <Badge
+                  tone="info"
+                  title="母版分配与各 agent 当前配置不一致，点「应用到各 agent」时会写入、更新或移除"
+                >
+                  待应用到 {pendingFor(row.id)} 处
+                </Badge>
+              {/if}
+              {#if extraFor(row.id) > 0}
+                <Badge
+                  tone="warn"
+                  title="这些 agent 的配置里已启用该 server，但母版未分配；应用时会移除或停用"
+                >
+                  配置里另有 {extraFor(row.id)} 个 agent
+                </Badge>
               {/if}
             </div>
             <div
@@ -597,18 +686,23 @@
               </button>
             </div>
 
-            <!-- agent 卡片：点整块切换 -->
+            <!-- agent 卡片：点整块切换；下方显示各 agent 当前配置的实际状态 -->
             <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
               {#each matrix.columns as col (col.agent)}
                 {@const on = isAssigned(row.id, col.agent)}
+                {@const state = stateOf(row.id, col.agent)}
                 <button
                   class="flex items-center gap-2.5 rounded-[var(--radius-md)] border px-3 py-2.5 text-left transition-all {!col.available
                     ? 'cursor-not-allowed border-[var(--color-border)] opacity-40'
                     : on
                       ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-accent-text)] shadow-sm'
-                      : 'border-[var(--color-border-strong)] bg-[var(--color-bg)] text-[var(--color-text)] hover:border-[var(--color-accent)] hover:bg-[var(--color-bg-hover)]'}"
+                      : state?.state === 'extra'
+                        ? 'border-[var(--color-warn)] bg-[var(--color-bg)] text-[var(--color-text)] hover:border-[var(--color-accent)] hover:bg-[var(--color-bg-hover)]'
+                        : 'border-[var(--color-border-strong)] bg-[var(--color-bg)] text-[var(--color-text)] hover:border-[var(--color-accent)] hover:bg-[var(--color-bg-hover)]'}"
                   disabled={!col.available || busy}
-                  title={col.available ? `切换「${row.id}」在 ${col.label}` : `${col.label} 不可用`}
+                  title={col.available
+                    ? `${on ? '取消分配' : '分配'}「${row.id}」到 ${col.label}${state ? ` · ${state.detail}` : ''}`
+                    : `${col.label} 不可用`}
                   aria-pressed={on}
                   aria-label={`${row.id} 在 ${col.label} ${on ? '已分配' : '未分配'}`}
                   onclick={() => toggleAgent(row.id, col.agent)}
@@ -627,6 +721,16 @@
                     <span class="block truncate text-[12px] font-medium">{col.label}</span>
                     {#if !col.available}
                       <span class="block text-[10px] opacity-70">未安装</span>
+                    {:else if state}
+                      <span
+                        class="block text-[10px] {on
+                          ? 'opacity-85'
+                          : state.state === 'extra'
+                            ? 'text-[var(--color-warn)]'
+                            : 'text-[var(--color-text-faint)]'}"
+                      >
+                        {cellLabel(state)}
+                      </span>
                     {:else if on}
                       <span class="block text-[10px] opacity-80">已分配</span>
                     {:else}
@@ -638,7 +742,7 @@
             </div>
 
             <div class="mt-3 text-[10px] text-[var(--color-text-faint)]">
-              改动已写入母版，点「应用到各 agent」后生效。
+              勾选改动已写入母版；卡片状态来自各 agent 当前配置文件，点「应用到各 agent」后生效。
             </div>
           </div>
         {/if}

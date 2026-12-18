@@ -637,6 +637,22 @@ export interface McpSyncReportView {
   log: string[];
 }
 
+/** MCP 导入预览。确认前只读扫描，列出将要写入母版的变更。 */
+export interface McpImportPreview {
+  /** 预览版本。确认时原样回传；母版或扫描结果变化会被后端拒绝 */
+  revision: string;
+  /** 新增 server 的摘要行 */
+  added: string[];
+  /** 连接配置更新摘要行 */
+  updated: string[];
+  /** 分配合并摘要行 */
+  assigned: string[];
+  /** 当前配置里已不存在、需要从母版移除的分配说明 */
+  removed: string[];
+  /** 多来源配置不一致、不会自动覆盖的提示 */
+  conflicts: string[];
+}
+
 /** 矩阵的列：一个 agent。 */
 export interface AgentColumn {
   agent: string;
@@ -656,6 +672,15 @@ export interface AgentColumn {
   supportedKinds: string[];
 }
 
+/** 矩阵的一格：某个 server 在某个 agent 上的实际状态。 */
+export interface McpCellState {
+  agent: string;
+  /** synced / pending_add / pending_update / extra / disabled */
+  state: string;
+  /** 给人看的说明，例如具体哪些字段不同 */
+  detail: string;
+}
+
 /** 矩阵的行：一个 MCP server。 */
 export interface MatrixRow {
   id: string;
@@ -666,6 +691,8 @@ export interface MatrixRow {
   enabled: boolean;
   /** 已分配给哪些 agent */
   assigned: string[];
+  /** 每个 agent 格子的实际状态；未分配且配置里也没有的格子不列出 */
+  states: McpCellState[];
   note: string;
 }
 
