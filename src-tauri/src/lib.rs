@@ -12,6 +12,7 @@ pub mod git;
 pub mod link;
 pub mod mcp;
 pub mod proc;
+pub mod prompt_usage;
 pub mod providers;
 pub mod skill_library;
 pub mod skills;
@@ -104,6 +105,8 @@ pub fn run_gui() {
             commands::apply_mcp_import,
             commands::usage_report,
             commands::set_usage_enabled,
+            commands::prompt_usage_report,
+            commands::prompt_mcp_probe,
         ])
         .run(tauri::generate_context!())
         .expect("启动 agentcenter 窗口失败");

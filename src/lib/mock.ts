@@ -18,6 +18,10 @@ import type {
   Mapping,
   OrphanAction,
   OrphanSkill,
+  PromptAgentUsage,
+  PromptMcpUsage,
+  PromptSkillUsage,
+  PromptUsageReport,
   RunResult,
   Skill,
   SkillMappingView,
@@ -431,6 +435,8 @@ const mockState = {
   codexModel: new Map<string, string | null>([['command', null]]),
   /** 预览模式下已勾选纳入统计的 agent。真实后端存在 agentcenter.toml 里 */
   usageEnabled: new Set<string>(['zcode']),
+  /** 预览模式下已探测过的 MCP server id。真实后端存在 prompt-probe-cache.json 里 */
+  promptProbed: new Set<string>(),
   /** Cursor 自带密钥的可变状态，让预览里点「写入」看得到变化 */
   cursorByok: {
     useOpenaiKey: true,
@@ -1589,9 +1595,226 @@ export async function handle(command: string, args?: Record<string, unknown>): P
       return ok(`${agent} 的用量统计已${on ? '启用' : '关闭'}`);
     }
 
+    case 'prompt_usage_report':
+      // 预览用固定样本：三家已装 agent 的 doc/skill/mcp 占用，
+      // 量级照本机 AGENTS.md 约 7.7 万字节（约 2 万 token）估算的。
+      return mockPromptReport() as unknown;
+
+    case 'prompt_mcp_probe': {
+      const serverId = String(args?.serverId ?? '');
+      // 预览里只有 context7 能探：第一次回 fresh，此后回 cache（模拟已落盘）
+      if (serverId === 'context7') {
+        const fresh = !mockState.promptProbed.has(serverId);
+        if (fresh) mockState.promptProbed.add(serverId);
+        return {
+          id: serverId,
+          status: 'ok',
+          source: fresh ? 'fresh' : 'cache',
+          probedAt: '2026-12-14T11:20:00Z',
+          error: '',
+          toolCount: 2,
+          probedTokens: 412,
+          tools: [
+            { name: 'query-docs', descriptionTokens: 96, schemaTokens: 180, totalTokens: 276 },
+            { name: 'resolve-library-id', descriptionTokens: 62, schemaTokens: 74, totalTokens: 136 },
+          ],
+        };
+      }
+      if (serverId === 'remote-example') {
+        return {
+          id: serverId,
+          status: 'ok',
+          source: 'fresh',
+          probedAt: '2026-12-16T09:40:00Z',
+          error: '',
+          toolCount: 1,
+          probedTokens: 286,
+          tools: [
+            { name: 'remote-ping', descriptionTokens: 54, schemaTokens: 232, totalTokens: 286 },
+          ],
+        };
+      }
+      return {
+        id: serverId,
+        status: 'failed',
+        source: '',
+        probedAt: '',
+        error: `启动失败：找不到命令（预览模式无真实进程）`,
+        toolCount: 0,
+        probedTokens: 0,
+        tools: [],
+      };
+    }
+
     default:
       throw new Error(`未实现的命令：${command}`);
   }
+}
+
+/**
+ * 系统提示词占用分析的预览样本。
+ *
+ * 三家已装（zcode / claude / codex）+ 一家未装（pi），
+ * 数字量级照本机实测：通用母版约 7.7 万字节、约 2 万 token。
+ * skill 常驻只有几十到一两百 token，MCP 配置文字更小，
+ * 和真实后端面对的比例一致：文档才是大头。
+ */
+function mockPromptReport(): PromptUsageReport {
+  const skill = (
+    name: string,
+    description: string,
+    constantTokens: number,
+    fullTokens: number,
+    bytes: number,
+  ): PromptSkillUsage => ({
+    name,
+    description,
+    missingDescription: description.trim() === '',
+    constantTokens,
+    fullTokens,
+    bytes,
+    path: `~/.agents/skills-library/${name}/SKILL.md`,
+  });
+
+  const mcp = (
+    id: string,
+    name: string,
+    transport: string,
+    enabled: boolean,
+    location: string,
+    configTokens: number,
+  ): PromptMcpUsage => {
+    // context7 预览样本默认带一条缓存命中，方便直接看到徽标和日期长什么样
+    const cached = id === 'context7';
+    return {
+      id,
+      name,
+      transport,
+      enabled,
+      location,
+      configTokens,
+      probeStatus: cached ? 'ok' : 'none',
+      probeSource: cached ? 'cache' : '',
+      probedAt: cached ? '2026-12-13T09:15:00Z' : '',
+      probeError: '',
+      probedTokens: cached ? 412 : 0,
+      toolCount: cached ? 2 : 0,
+      tools: cached
+        ? [
+            { name: 'query-docs', descriptionTokens: 96, schemaTokens: 180, totalTokens: 276 },
+            { name: 'resolve-library-id', descriptionTokens: 62, schemaTokens: 74, totalTokens: 136 },
+          ]
+        : [],
+    };
+  };
+
+  const commonTokens = 21480;
+  const commonBytes = 77120;
+
+  const agents: PromptAgentUsage[] = [
+    {
+      agent: 'zcode',
+      label: 'ZCode',
+      installed: true,
+      docTokens: commonTokens,
+      docBytes: commonBytes,
+      docPath: '~/.zcode/AGENTS.md',
+      hasSpecific: false,
+      commonTokens,
+      specificTokens: 0,
+      skills: [
+        skill('deepseek-search', '用 DeepSeek 官方 Search / Fetch 接口做联网搜索与网页正文抓取，秒级返回', 42, 1880, 6412),
+        skill('frontend-admin-ui', '后台筛选、列表、表单与保存流程的界面设计与实现规范', 38, 2410, 8305),
+        skill('git-push-rebase', 'git 提交/推送/变基全流程：分支绑定、范围分组提交、rebase 冲突处理', 36, 1120, 3904),
+        skill('eli5', '按指定受众层次解释概念与代码，自动调整深度与术语密度', 31, 640, 2200),
+        skill('odd-one', '缺 description 的示例，预览里用来验证缺失提示', 12, 480, 1650),
+      ],
+      mcp: [
+        mcp('context7', 'Context7', 'stdio', true, '母版 mcp.toml', 18),
+        mcp('remote-example', '远程示例', 'http', false, '母版 mcp.toml', 15),
+        mcp('chrome-devtools', 'Chrome DevTools', 'stdio', true, '.zcode 配置（未受管）', 24),
+      ],
+      totalConstantTokens: commonTokens + 42 + 38 + 36 + 31 + 12 + 18 + 24,
+      skillsConstantTokens: 42 + 38 + 36 + 31 + 12,
+      mcpConfigTokens: 18 + 24,
+      hasProbedMcp: false,
+      note: '',
+    },
+    {
+      agent: 'claude',
+      label: 'Claude Code',
+      installed: true,
+      docTokens: commonTokens + 1240,
+      docBytes: commonBytes + 4410,
+      docPath: '~/.claude/CLAUDE.md',
+      hasSpecific: true,
+      commonTokens,
+      specificTokens: 1240,
+      skills: [
+        skill('deepseek-search', '用 DeepSeek 官方 Search / Fetch 接口做联网搜索与网页正文抓取，秒级返回', 42, 1880, 6412),
+        skill('ai-text-readable', '让 AI 生成的文档与注释读得懂，清理黑话、核对术语表', 29, 980, 3350),
+        skill('plan-execute', '跨模块任务先写计划再执行，记录验证结果', 24, 860, 2900),
+      ],
+      mcp: [
+        mcp('context7', 'Context7', 'stdio', true, '母版 mcp.toml', 18),
+        mcp('playwright', 'Playwright', 'stdio', true, '~/.claude.json', 21),
+      ],
+      totalConstantTokens: commonTokens + 1240 + 95 + 39,
+      skillsConstantTokens: 95,
+      mcpConfigTokens: 39,
+      hasProbedMcp: false,
+      note: '',
+    },
+    {
+      agent: 'codex',
+      label: 'Codex CLI',
+      installed: true,
+      docTokens: commonTokens,
+      docBytes: commonBytes,
+      docPath: '~/.codex/AGENTS.md',
+      hasSpecific: false,
+      commonTokens,
+      specificTokens: 0,
+      skills: [
+        skill('deepseek-search', '用 DeepSeek 官方 Search / Fetch 接口做联网搜索与网页正文抓取，秒级返回', 42, 1880, 6412),
+        skill('frontend-design-chatgpt', 'ChatGPT 风格界面：浅灰分层、克制边框、侧栏与聊天输入框', 33, 1520, 5200),
+      ],
+      mcp: [mcp('context7', 'Context7', 'stdio', true, '母版 mcp.toml', 18)],
+      totalConstantTokens: commonTokens + 75 + 18,
+      skillsConstantTokens: 75,
+      mcpConfigTokens: 18,
+      hasProbedMcp: false,
+      note: '原生读共享技能目录 ~/.agents/skills，列表已按使用范围规则展开',
+    },
+    {
+      agent: 'pi',
+      label: 'Pi',
+      installed: false,
+      docTokens: commonTokens,
+      docBytes: commonBytes,
+      docPath: '~/.pi/agent/AGENTS.md',
+      hasSpecific: false,
+      commonTokens,
+      specificTokens: 0,
+      skills: [
+        skill('deepseek-search', '用 DeepSeek 官方 Search / Fetch 接口做联网搜索与网页正文抓取，秒级返回', 42, 1880, 6412),
+      ],
+      mcp: [mcp('context7', 'Context7', 'stdio', true, '母版 mcp.toml', 18)],
+      totalConstantTokens: commonTokens + 42 + 18,
+      skillsConstantTokens: 42,
+      mcpConfigTokens: 18,
+      hasProbedMcp: false,
+      note: '未安装，以下数字为装上后的预估占用',
+    },
+  ];
+
+  return {
+    agents,
+    commonTokens,
+    commonBytes,
+    method:
+      '估算公式：ASCII 字符每 4 个约 1 token，非 ASCII 字符（如汉字）每个约 1 token。本地算不出各家模型的真分词，误差约 ±10–20%，只用来横向对比谁胖。',
+  };
 }
 
 /** 供界面展示的当前时间戳，避免 lint 报未使用。 */

@@ -35,6 +35,8 @@ import type {
   ProviderImportSettings,
   ProviderMatrix,
   ProviderSyncReport,
+  PromptMcpProbe,
+  PromptUsageReport,
   ProviderView,
   RunResult,
   Skill,
@@ -517,3 +519,22 @@ export const usageReport = (days: number, refresh = false) =>
  */
 export const setUsageEnabled = (agent: string, on: boolean) =>
   call<RunResult>('set_usage_enabled', { agent, on });
+
+// ---- 系统提示词占用分析 ----
+
+/**
+ * 读全部 agent 的系统提示词占用：指令文档 + 常驻 skill + MCP 配置。
+ *
+ * 只读，不写盘。MCP 那部分默认只是配置文字的估算（不含工具定义），
+ * 点单条「探测」才会真启动该 server 读工具列表。
+ */
+export const promptUsageReport = () => call<PromptUsageReport>('prompt_usage_report');
+
+/**
+ * 探测一条 MCP server 的真实工具定义占用。
+ *
+ * 真启动进程，最慢约 20 秒，界面上要转圈等。远程型回
+ * `unsupported`，母版里没有（未受管）回 `failed`。
+ */
+export const promptMcpProbe = (serverId: string) =>
+  call<PromptMcpProbe>('prompt_mcp_probe', { serverId });

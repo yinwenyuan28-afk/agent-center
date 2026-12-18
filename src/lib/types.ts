@@ -785,3 +785,143 @@ export interface UsageCharts {
   /** 折线图横轴日期，升序 */
   dates: string[];
 }
+
+// ---- 系统提示词占用分析 ----
+
+/** 一个 MCP 工具的定义占用估算（探测成功时才有）。 */
+export interface PromptMcpTool {
+  /** 工具名 */
+  name: string;
+  /** name + description 的估算 token 数 */
+  descriptionTokens: number;
+  /** 参数 schema 的估算 token 数 */
+  schemaTokens: number;
+  /** 本工具合计 */
+  totalTokens: number;
+}
+
+/**
+ * 一个 agent 启用的一条 MCP server 及其占用。
+ *
+ * 默认 probeStatus 为 `none`：只算了本地配置文字的估算值，不含工具定义。
+ * 点「探测」后变 `ok` / `failed` / `unsupported`。
+ */
+export interface PromptMcpUsage {
+  /** server 标识 */
+  id: string;
+  /** 展示名 */
+  name: string;
+  /** 传输协议：stdio / sse / http */
+  transport: string;
+  /** 在该 agent 里是否启用。停用的仍列出来，合计不算 */
+  enabled: boolean;
+  /** 在哪读到的（母版或配置文件名） */
+  location: string;
+  /** 本地配置文字的估算 token 数（不含工具定义） */
+  configTokens: number;
+  /** 探测状态：none / ok / failed / unsupported */
+  probeStatus: string;
+  /** 探测来源：fresh（刚探）/ cache（缓存命中）/ 空串（未探） */
+  probeSource: string;
+  /** 探测完成时间（ISO 8601 UTC）。未探时为空串 */
+  probedAt: string;
+  /** 探测失败原因。成功或未探测时为空串 */
+  probeError: string;
+  /** 工具定义合计的估算 token 数。未探测时为 0 */
+  probedTokens: number;
+  /** 探测到的工具数。未探测时为 0 */
+  toolCount: number;
+  /** 每个工具的占用明细。未探测或失败时为空 */
+  tools: PromptMcpTool[];
+}
+
+/**
+ * 一个 agent 实际启用的一条 skill 及两部分占用。
+ *
+ * 列表只显示常驻部分（name + description），全文在展开时单独看，
+ * 不计入合计 —— 全文是任务触发时才读进来。
+ */
+export interface PromptSkillUsage {
+  /** skill 目录名 */
+  name: string;
+  /** frontmatter 里的 description */
+  description: string;
+  /** description 为空时为 true */
+  missingDescription: boolean;
+  /** 常驻估算：name + description */
+  constantTokens: number;
+  /** SKILL.md 全文估算，不计入合计 */
+  fullTokens: number;
+  /** SKILL.md 全文字节数 */
+  bytes: number;
+  /** SKILL.md 实际路径（~ 形式） */
+  path: string;
+}
+
+/** 一个 agent 的系统提示词占用：指令文档 + 常驻 skill + MCP 配置。 */
+export interface PromptAgentUsage {
+  /** agent 标识 */
+  agent: string;
+  /** 展示名 */
+  label: string;
+  /** 配置根目录是否存在。false 表示未安装，数字仍按母版/共享盘算 */
+  installed: boolean;
+  /** 指令文档（通用 + 专用合成后）的估算 token 数 */
+  docTokens: number;
+  /** 指令文档字节数 */
+  docBytes: number;
+  /** 指令文档实际落点路径（~ 形式） */
+  docPath: string;
+  /** 是否有专用片段 */
+  hasSpecific: boolean;
+  /** 通用母版部分的估算 token 数 */
+  commonTokens: number;
+  /** 专用片段部分的估算 token 数。没有专用片段时为 0 */
+  specificTokens: number;
+  /** 实际启用的 skill 列表 */
+  skills: PromptSkillUsage[];
+  /** 实际启用的 MCP server 列表（含停用的，停用不计入合计） */
+  mcp: PromptMcpUsage[];
+  /** 合计常量 = docTokens + skillsConstantTokens + mcpConfigTokens */
+  totalConstantTokens: number;
+  /** 其中的 skill 常驻合计 */
+  skillsConstantTokens: number;
+  /** 其中的 MCP 配置合计（只算启用的） */
+  mcpConfigTokens: number;
+  /** 是否有任意一条 MCP 探测成功 */
+  hasProbedMcp: boolean;
+  /** 口径说明，如未安装、共享目录等 */
+  note: string;
+}
+
+/** 系统提示词占用总报告。 */
+export interface PromptUsageReport {
+  /** 每个 agent 的占用，顺序同注册表 */
+  agents: PromptAgentUsage[];
+  /** 通用母版本身的估算 token 数 */
+  commonTokens: number;
+  /** 通用母版本身的字节数 */
+  commonBytes: number;
+  /** 估算公式的人话说明，显示在页首 */
+  method: string;
+}
+
+/** 一次 MCP 单条探测的结果。 */
+export interface PromptMcpProbe {
+  /** server 标识 */
+  id: string;
+  /** ok / failed / unsupported */
+  status: string;
+  /** 探测来源：fresh（刚探）/ cache（缓存命中）/ 空串（失败或不支持） */
+  source: string;
+  /** 探测完成时间（ISO 8601 UTC）。失败或不支持时为空串 */
+  probedAt: string;
+  /** 失败原因。成功时为空串 */
+  error: string;
+  /** 工具数 */
+  toolCount: number;
+  /** 工具定义合计的估算 token 数 */
+  probedTokens: number;
+  /** 每个工具的明细 */
+  tools: PromptMcpTool[];
+}

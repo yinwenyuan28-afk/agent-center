@@ -1135,3 +1135,166 @@ pub struct UsageCharts {
     /// 折线图的横轴日期，升序
     pub dates: Vec<String>,
 }
+
+// ---- 系统提示词占用分析 ----
+
+/// 一个 MCP 工具的定义占用估算（探测成功时才有）。
+///
+/// 同时出现在探测缓存文件里，所以需要 Deserialize。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptMcpTool {
+    /// 工具名
+    pub name: String,
+    /// name + description 的估算 token 数
+    pub description_tokens: u64,
+    /// 参数 schema 的估算 token 数
+    pub schema_tokens: u64,
+    /// 本工具合计的估算 token 数
+    pub total_tokens: u64,
+}
+
+/// 一个 agent 启用的一条 MCP server 及其占用。
+///
+/// 默认 `probe_status = "none"`：只算了本地配置文字的估算值，
+/// **不含**工具定义 —— 工具定义只有启动 server 后调 tools/list 才知道，
+/// 本地配置文件里没有。用户点「探测」后 `probe_status` 变 `"ok"`（成功）
+/// 或 `"failed"`（失败，原因在 `probe_error`），远程型直接 `"unsupported"`。
+///
+/// 探测成功的结果会落到 `~/.agents/prompt-probe-cache.json`，按 server 的
+/// 配置指纹（command/args/env/cwd/url 的哈希）校验：指纹对得上时
+/// `probe_status` 直接回填 `"ok"` 并带上缓存的 `probed_at`，不必再启动进程；
+/// 配置改过、指纹对不上就回退到 `"none"`，等用户重点探测。
+/// `probe_source` 区分这次的数字是刚探的（`"fresh"`）、缓存里读的（`"cache"`）
+/// 还是没有（空串）。缓存命中时 `tools` 仍带明细，界面可展开看。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptMcpUsage {
+    /// server 标识
+    pub id: String,
+    /// 展示名，为空时同 id
+    pub name: String,
+    /// 传输协议：stdio / sse / http
+    pub transport: String,
+    /// 在该 agent 里是否启用。停用的不计入合计，但在列表里仍显示
+    pub enabled: bool,
+    /// 在哪读到的，如配置文件名
+    pub location: String,
+    /// 本地配置文字的估算 token 数（不含工具定义）
+    pub config_tokens: u64,
+    /// 探测状态：none / ok / failed / unsupported
+    pub probe_status: String,
+    /// 探测来源：fresh（刚探）/ cache（缓存命中）/ 空串（未探）
+    pub probe_source: String,
+    /// 探测完成时间（ISO 8601 UTC）。未探时为空串
+    pub probed_at: String,
+    /// 探测失败原因。成功或未探测时为空串
+    pub probe_error: String,
+    /// 工具定义合计的估算 token 数。未探测时为 0
+    pub probed_tokens: u64,
+    /// 探测到的工具数。未探测时为 0
+    pub tool_count: u64,
+    /// 每个工具的占用明细。未探测或失败时为空
+    pub tools: Vec<PromptMcpTool>,
+}
+
+/// 一个 agent 实际启用的一条 skill 及两部分占用。
+///
+/// 各 agent 启动时通常只把 name + description 放进系统提示词（常驻清单），
+/// SKILL.md 全文是任务触发时才读进来。所以列表只显示常驻部分，
+/// 全文 token 供展开查看、**不计入合计**。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSkillUsage {
+    /// skill 目录名
+    pub name: String,
+    /// frontmatter 里的 description
+    pub description: String,
+    /// description 为空时为 true（界面提示补 description）
+    pub missing_description: bool,
+    /// 常驻估算：name + description 的估算 token 数
+    pub constant_tokens: u64,
+    /// SKILL.md 全文的估算 token 数，不计入合计，触发任务时才占用
+    pub full_tokens: u64,
+    /// SKILL.md 全文字节数
+    pub bytes: u64,
+    /// SKILL.md 实际路径（`~` 形式）
+    pub path: String,
+}
+
+/// 一个 agent 的系统提示词占用：指令文档 + 常驻 skill + MCP 配置。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptAgentUsage {
+    /// agent 标识
+    pub agent: String,
+    /// 展示名
+    pub label: String,
+    /// 配置根目录是否存在。false 表示未安装，数字仍按母版/共享盘算、界面要标注
+    pub installed: bool,
+    /// 该 agent 最终读到的指令文档估算 token 数（通用 + 专用合成后）
+    pub doc_tokens: u64,
+    /// 该 agent 最终读到的指令文档字节数
+    pub doc_bytes: u64,
+    /// 指令文档实际落点路径（`~` 形式）
+    pub doc_path: String,
+    /// 是否有专用片段。有则 doc_tokens = 通用 + 专用
+    pub has_specific: bool,
+    /// 通用母版部分的估算 token 数
+    pub common_tokens: u64,
+    /// 专用片段部分的估算 token 数。没有专用片段时为 0
+    pub specific_tokens: u64,
+    /// 实际启用的 skill 列表
+    pub skills: Vec<PromptSkillUsage>,
+    /// 实际启用的 MCP server 列表（含停用的，停用不计入合计）
+    pub mcp: Vec<PromptMcpUsage>,
+    /// 合计常量部分 = doc_tokens + skills_constant_tokens + mcp_config_tokens
+    pub total_constant_tokens: u64,
+    /// 其中的 skill 常驻合计
+    pub skills_constant_tokens: u64,
+    /// 其中的 MCP 配置合计（只算启用的，不含工具定义）
+    pub mcp_config_tokens: u64,
+    /// 是否有任意一条 MCP 探测成功（探测成功后界面把该条的 token 换成工具定义）
+    pub has_probed_mcp: bool,
+    /// 口径说明，如未安装、目录不存在、共享目录等
+    pub note: String,
+}
+
+/// 系统提示词占用总报告：每个 agent 的三部分之和，并排对比谁最臃肿。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptUsageReport {
+    /// 每个 agent 的占用，顺序同侧栏注册表
+    pub agents: Vec<PromptAgentUsage>,
+    /// 通用母版本身的估算 token 数
+    pub common_tokens: u64,
+    /// 通用母版本身的字节数
+    pub common_bytes: u64,
+    /// 估算公式的人话说明，显示在页首
+    pub method: String,
+}
+
+/// 一次 MCP 单条探测的结果。
+///
+/// `status`：ok / failed / unsupported。失败时 `error` 说明原因，
+/// 工具列表为空。界面拿到后把对应行更新成真实工具定义占用。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptMcpProbe {
+    /// server 标识
+    pub id: String,
+    /// ok / failed / unsupported
+    pub status: String,
+    /// 探测来源：fresh（刚探）/ cache（缓存命中，未启动进程）/ 空串（失败或不支持）
+    pub source: String,
+    /// 探测完成时间（ISO 8601 UTC）。失败或不支持时为空串
+    pub probed_at: String,
+    /// 失败原因。成功时为空串
+    pub error: String,
+    /// 工具数
+    pub tool_count: u64,
+    /// 工具定义合计的估算 token 数
+    pub probed_tokens: u64,
+    /// 每个工具的明细
+    pub tools: Vec<PromptMcpTool>,
+}

@@ -10,6 +10,7 @@
   import Store from './pages/Store.svelte';
   import Providers from './pages/Providers.svelte';
   import Mcp from './pages/Mcp.svelte';
+  import PromptUsage from './pages/PromptUsage.svelte';
   import Usage from './pages/Usage.svelte';
   import Git from './pages/Git.svelte';
   import Settings from './pages/Settings.svelte';
@@ -25,6 +26,7 @@
     | 'providers'
     | 'providers-enable'
     | 'mcp'
+    | 'prompt-usage'
     | 'usage'
     | 'settings'
     | 'git';
@@ -55,6 +57,8 @@
       ],
     },
     { id: 'mcp', label: 'MCP', hint: '池 + 分配' },
+    // 系统提示词占用：冷启动时注入了多少，各 agent 横向对比
+    { id: 'prompt-usage', label: '系统提示词占用分析', hint: '冷启动' },
     // 用量统计：读各 agent 自己写的会话文件，默认不读
     { id: 'usage', label: 'Token 用量', hint: '按需读取' },
     { id: 'git', label: 'Git', hint: '版本管理' },
@@ -226,6 +230,8 @@
         />
       {:else if current === 'mcp'}
         <Mcp />
+      {:else if current === 'prompt-usage'}
+        <PromptUsage />
       {:else if current === 'usage'}
         <Usage />
       {:else if current === 'settings'}

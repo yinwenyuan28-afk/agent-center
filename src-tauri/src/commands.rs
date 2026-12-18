@@ -1399,3 +1399,28 @@ pub fn set_usage_enabled(agent: String, on: bool) -> Result<RunResult, String> {
         Err(e) => Ok(RunResult::failure(1, e.to_string())),
     }
 }
+
+// ---- 系统提示词占用分析 ----
+
+/// 读全部 agent 的系统提示词占用：指令文档 + 常驻 skill + MCP 配置。
+///
+/// 只读，不写任何文件。读盘量小（几个配置文件 + 扫 skill 目录），
+/// 同步执行即可；MCP 探测是慢操作，单独走 `prompt_mcp_probe`。
+#[tauri::command]
+pub fn prompt_usage_report() -> Result<crate::types::PromptUsageReport, String> {
+    Ok(crate::prompt_usage::build_report())
+}
+
+/// 探测一条 MCP server 的真实工具定义占用。
+///
+/// 真启动该 stdio server 进程读 `tools/list`，最慢 20 秒 ——
+/// 必须放阻塞线程，否则会卡住界面线程。
+/// 参数 server_id 是母版里的 id；远程型回 unsupported，未受管回 failed。
+#[tauri::command]
+pub async fn prompt_mcp_probe(
+    server_id: String,
+) -> Result<crate::types::PromptMcpProbe, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::prompt_usage::probe_one(&server_id))
+        .await
+        .map_err(|e| format!("探测任务失败：{e}"))
+}
