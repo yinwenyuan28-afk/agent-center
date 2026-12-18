@@ -27,7 +27,7 @@
   let open = $state(false);
 </script>
 
-<div class={cn('text-[12px]', className)}>
+<div class={cn('relative text-[12px]', className)}>
   <button
     type="button"
     class="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] text-[var(--color-text-faint)] transition-colors hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-muted)]"
@@ -40,8 +40,9 @@
   </button>
 
   {#if open}
+    <!-- 浮层：盖在下方内容上，不占文档流高度，收起后立刻消失不留空白 -->
     <div
-      class="mt-1 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-3 py-2 leading-relaxed text-[var(--color-text-muted)]"
+      class="absolute left-0 top-full z-50 mt-1 w-[min(560px,90vw)] rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-3 py-2 leading-relaxed text-[var(--color-text-muted)] shadow-lg"
     >
       {@render children()}
     </div>
