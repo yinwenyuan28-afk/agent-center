@@ -12,6 +12,11 @@
 //! 上游提供 `/messages`，原样转发；其余走转换：母版协议是 OpenAI Responses
 //! 就翻成 `/responses`，其余翻成 `/chat/completions`。
 //!
+//! 上游回复里的推理内容（Responses 的 reasoning 项、`reasoning_summary_text`
+//! 增量，Chat 的 `reasoning_content`）翻成 Anthropic `thinking` 块回传。
+//! 不传的话，Claude Code 在模型思考期间（高推理档位下动辄数秒到数分钟）
+//! 界面完全没有输出，看起来像卡死，也没法用 Ctrl+O 展开看思考摘要。
+//!
 //! 转换只在 agentcenter 窗口开着时生效。密钥不写进这个文件，
 //! Claude Code 用 `ANTHROPIC_AUTH_TOKEN` 带过来，这里原样交给上游。
 
@@ -934,6 +939,18 @@ pub fn chat_response_to_anthropic(src: &Value, fallback_model: &str) -> Value {
         .unwrap_or(Value::Null);
     let message = choice.get("message").cloned().unwrap_or(Value::Null);
     let mut blocks = Vec::new();
+    // Chat 格式没有标准的思考字段，DeepSeek 系上游用 `reasoning_content`
+    // 携带推理文本。有值时先放一个 thinking 块，Claude Code 才有思考过程
+    // 可显示（并用 Ctrl+O 展开看），否则推理全程界面一片空白。
+    if let Some(thinking) = message.get("reasoning_content").and_then(|v| v.as_str()) {
+        if !thinking.is_empty() {
+            blocks.push(json!({
+                "type": "thinking",
+                "thinking": thinking,
+                "signature": ""
+            }));
+        }
+    }
     if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
         if !text.is_empty() {
             blocks.push(json!({"type":"text","text":text}));
@@ -1076,19 +1093,59 @@ pub fn to_responses_body(src: &Value) -> Value {
     Value::Object(out)
 }
 
+/// 取一个 Responses `reasoning` 输出项里的全部思考文本。
+///
+/// 参数：`item` 是 `output[]` 里 `type == "reasoning"` 的一项。
+/// 返回值：摘要段文本（`summary[].text`）与推理段文本（`content[].text`）
+/// 按出现顺序拼在一起；两处都没有时为空串。
+///
+/// 设计意图：上游把推理放在独立的 reasoning 项里（流式时是
+/// `reasoning_summary_text.delta` 增量）。一次性返回时要在正文块之前
+/// 还原成 Anthropic thinking 块，Claude Code 才能显示思考过程；
+/// 丢掉它的话，界面在模型思考期间完全没有输出，看起来像卡死。
+fn reasoning_text_from_item(item: &Value) -> String {
+    let mut text = String::new();
+    for key in ["summary", "content"] {
+        if let Some(parts) = item.get(key).and_then(|v| v.as_array()) {
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+    text
+}
+
 pub fn responses_response_to_anthropic(src: &Value, fallback_model: &str) -> Value {
     let mut blocks = Vec::new();
     let mut text = String::new();
     if let Some(items) = src.get("output").and_then(|v| v.as_array()) {
         for item in items {
             let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if ty == "message" {
+            if ty == "reasoning" {
+                // 思考项排在正文前面，按上游顺序先放 thinking 块。
+                // signature 上游没有传（encrypted_content 为空），填空串：
+                // 本地显示不需要它，下一轮历史里的 thinking 块在转回
+                // 上游时也会被忽略，不会把空签名发给上游校验。
+                let thinking = reasoning_text_from_item(item);
+                if !thinking.is_empty() {
+                    blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": ""
+                    }));
+                }
+            } else if ty == "message" {
                 if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
                     for part in parts {
                         if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                             text.push_str(t);
                         }
                     }
+                }
+                if !text.is_empty() {
+                    blocks.push(json!({"type":"text","text":text.clone()}));
                 }
             } else if ty == "function_call" {
                 let args = item
@@ -1106,12 +1163,17 @@ pub fn responses_response_to_anthropic(src: &Value, fallback_model: &str) -> Val
         }
     }
     if text.is_empty() {
+        // 上游没给 message 项、只给了顶层 output_text 时，补一个正文块；
+        // 位置排在开头的 thinking 块之后、其它块之前。
         if let Some(t) = src.get("output_text").and_then(|v| v.as_str()) {
-            text = t.to_string();
+            if !t.is_empty() {
+                let pos = blocks
+                    .iter()
+                    .take_while(|b| b.get("type").and_then(|v| v.as_str()) == Some("thinking"))
+                    .count();
+                blocks.insert(pos, json!({"type":"text","text":t}));
+            }
         }
-    }
-    if !text.is_empty() {
-        blocks.insert(0, json!({"type":"text","text":text}));
     }
     let stop = if blocks.iter().any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
     {
@@ -1145,6 +1207,13 @@ struct AnthropicStream {
     model: String,
     started: bool,
     text_open: bool,
+    /// 正文块的序号。思考块出现后正文不再是 0 号块，写死 0 会让
+    /// Claude Code 把思考增量和正文增量对到同一个块上。
+    text_index: u32,
+    /// 当前有没有开着的思考块（thinking），以及它的序号。
+    thinking_open: bool,
+    thinking_index: u32,
+    /// 下一个可用的块序号，分配时先占号再递增。
     index: u32,
     tools: BTreeMap<u64, ToolBuf>,
     closed: bool,
@@ -1158,6 +1227,9 @@ impl AnthropicStream {
             model: model.to_string(),
             started: false,
             text_open: false,
+            text_index: 0,
+            thinking_open: false,
+            thinking_index: 0,
             index: 0,
             tools: BTreeMap::new(),
             closed: false,
@@ -1187,6 +1259,14 @@ impl AnthropicStream {
         };
         let mut out = String::new();
         if let Some(delta) = choice.get("delta") {
+            // DeepSeek 系上游在流式增量里用 `reasoning_content` 携带思考文本，
+            // 与普通 Responses 的 reasoning 事件是同一件事：先开思考块再发增量。
+            if let Some(thinking) = delta.get("reasoning_content").and_then(|t| t.as_str()) {
+                if !thinking.is_empty() {
+                    out.push_str(&self.ensure_thinking());
+                    out.push_str(&self.thinking_delta(thinking));
+                }
+            }
             if let Some(text) = delta.get("content").and_then(|t| t.as_str()) {
                 if !text.is_empty() {
                     out.push_str(&self.ensure_text());
@@ -1194,7 +1274,7 @@ impl AnthropicStream {
                         "content_block_delta",
                         &json!({
                             "type":"content_block_delta",
-                            "index":0,
+                            "index": self.text_index,
                             "delta":{"type":"text_delta","text":text}
                         }),
                     ));
@@ -1247,11 +1327,46 @@ impl AnthropicStream {
                 "content_block_delta",
                 &json!({
                     "type":"content_block_delta",
-                    "index":0,
+                    "index": self.text_index,
                     "delta":{"type":"text_delta","text":text}
                 }),
             ));
             return out;
+        }
+        if ty == "response.reasoning_summary_text.delta" || ty == "response.reasoning_text.delta" {
+            // 思考增量：先开 thinking 块，再把这段思考文字发过去。
+            // 思考期间正文一个字都没有，只有把思考实时传回，Claude Code
+            // 界面才不会长时间空白、看起来像卡死。
+            let text = v.get("delta").and_then(|t| t.as_str()).unwrap_or("");
+            if text.is_empty() {
+                return String::new();
+            }
+            let mut out = self.ensure_thinking();
+            out.push_str(&self.thinking_delta(text));
+            return out;
+        }
+        if ty == "response.output_item.added" {
+            // reasoning 项开始出现就把思考块开出来，不等第一个增量。
+            if v.pointer("/item/type").and_then(|t| t.as_str()) == Some("reasoning") {
+                return self.ensure_thinking();
+            }
+            return String::new();
+        }
+        if ty == "response.output_item.done" {
+            if v.pointer("/item/type").and_then(|t| t.as_str()) == Some("reasoning") {
+                if self.thinking_open {
+                    return self.close_thinking();
+                }
+                // 全程没有增量、只在完成项里带了摘要文本的上游：整段补发成一个思考块。
+                let text = reasoning_text_from_item(v.pointer("/item").unwrap_or(&Value::Null));
+                if !text.is_empty() {
+                    let mut out = self.ensure_thinking();
+                    out.push_str(&self.thinking_delta(&text));
+                    out.push_str(&self.close_thinking());
+                    return out;
+                }
+            }
+            return String::new();
         }
         if ty == "response.completed" || ty == "response.incomplete" {
             if let Some(resp) = v.get("response") {
@@ -1311,17 +1426,86 @@ impl AnthropicStream {
         self.close(reason)
     }
 
+    /// 确保思考块（Anthropic `thinking` 内容块）已经打开：没开消息先开消息，
+    /// 没开思考块就占一个序号并发块开始事件。
+    ///
+    /// 参数：无（用 `self` 的模型名与序号计数器）。
+    /// 返回值：需要发出的 SSE 片段；已开着时为空串。
+    /// 设计意图：上游推理开始时就开块，后续每段思考增量都归到这块，
+    /// Claude Code 据此在界面上显示正在思考，而不是长时间无任何输出。
+    /// `signature` 上游没有给（`encrypted_content` 为空），填空串仅供显示；
+    /// 下一轮历史里的 thinking 块转回上游时被直接忽略，不影响请求。
+    fn ensure_thinking(&mut self) -> String {
+        let mut out = String::new();
+        if !self.started {
+            out.push_str(&self.message_start());
+        }
+        if !self.thinking_open {
+            self.thinking_index = self.index;
+            self.index += 1;
+            out.push_str(&sse(
+                "content_block_start",
+                &json!({
+                    "type":"content_block_start",
+                    "index": self.thinking_index,
+                    "content_block":{"type":"thinking","thinking":"","signature":""}
+                }),
+            ));
+            self.thinking_open = true;
+        }
+        out
+    }
+
+    /// 把一段思考文字发成 thinking 增量事件。
+    ///
+    /// 参数：`text` 是上游这一段的推理文本。
+    /// 返回值：一条 `content_block_delta`（`thinking_delta`）SSE 片段。
+    /// 调用前必须已由 [`Self::ensure_thinking`] 打开思考块。
+    fn thinking_delta(&self, text: &str) -> String {
+        sse(
+            "content_block_delta",
+            &json!({
+                "type":"content_block_delta",
+                "index": self.thinking_index,
+                "delta":{"type":"thinking_delta","thinking": text}
+            }),
+        )
+    }
+
+    /// 关闭当前打开的思考块。
+    ///
+    /// 返回值：块结束事件的 SSE 片段；没有开着的思考块时为空串。
+    /// 上游 reasoning 项完成时、正文开始前、整条流收尾时都要先关它，
+    /// Anthropic 格式要求同一时刻只有一个打开的内容块。
+    fn close_thinking(&mut self) -> String {
+        if !self.thinking_open {
+            return String::new();
+        }
+        self.thinking_open = false;
+        sse(
+            "content_block_stop",
+            &json!({"type":"content_block_stop","index": self.thinking_index}),
+        )
+    }
+
+    /// 确保正文块已经打开：没开消息先开消息，思考块还开着先关掉它，
+    /// 再占一个序号并发正文块开始事件。
+    ///
+    /// 返回值：需要发出的 SSE 片段；正文块已开着时（思考已关）为空串。
     fn ensure_text(&mut self) -> String {
         let mut out = String::new();
         if !self.started {
             out.push_str(&self.message_start());
         }
+        out.push_str(&self.close_thinking());
         if !self.text_open {
+            self.text_index = self.index;
+            self.index += 1;
             out.push_str(&sse(
                 "content_block_start",
                 &json!({
                     "type":"content_block_start",
-                    "index": self.index,
+                    "index": self.text_index,
                     "content_block":{"type":"text","text":""}
                 }),
             ));
@@ -1358,13 +1542,14 @@ impl AnthropicStream {
         if !self.started {
             out.push_str(&self.message_start());
         }
+        // 收尾前先把可能还开着的思考块关掉，再关正文块。
+        out.push_str(&self.close_thinking());
         if self.text_open {
             out.push_str(&sse(
                 "content_block_stop",
-                &json!({"type":"content_block_stop","index":0}),
+                &json!({"type":"content_block_stop","index": self.text_index}),
             ));
             self.text_open = false;
-            self.index += 1;
         }
         let tools: Vec<ToolBuf> = std::mem::take(&mut self.tools).into_values().collect();
         for tool in tools {
@@ -1602,6 +1787,107 @@ mod tests {
         assert_eq!(out["content"][0]["text"], "pong");
         assert_eq!(out["stop_reason"], "end_turn");
         assert_eq!(out["usage"]["input_tokens"], 3);
+    }
+
+    /// Responses 流式的推理增量要变成 thinking 块先发出去，正文再排在其后。
+    /// 这是界面在模型思考期间不空白的关键：早期实现直接丢弃推理事件，
+    /// Claude Code 要等正文出来才有任何输出。
+    #[test]
+    fn responses_stream_reasoning_becomes_thinking_block() {
+        let mut s = AnthropicStream::new("m");
+        let added = s.push_responses(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","summary":[]}}"#,
+        );
+        assert!(added.contains("message_start"), "推理开始就应先开消息: {added}");
+        assert!(added.contains("\"type\":\"thinking\""), "应开 thinking 块: {added}");
+        assert!(added.contains("\"index\":0"), "思考块应占 0 号: {added}");
+
+        let delta = s.push_responses(
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"We "}"#,
+        );
+        assert!(delta.contains("thinking_delta"), "思考增量应转成 thinking_delta: {delta}");
+        assert!(delta.contains("We "), "思考文字应原样带出: {delta}");
+
+        let done = s.push_responses(
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"We need"}]}}"#,
+        );
+        assert!(
+            done.contains("content_block_stop") && done.contains("\"index\":0"),
+            "推理项结束应关掉 0 号思考块: {done}"
+        );
+
+        let text = s.push_responses(r#"{"type":"response.output_text.delta","delta":"408"}"#);
+        assert!(
+            text.contains("\"index\":1"),
+            "正文块应排在思考块之后(1 号): {text}"
+        );
+        assert!(text.contains("text_delta"), "正文增量应是 text_delta: {text}");
+
+        let end = s.push_responses(r#"{"type":"response.completed","response":{"output":[]}}"#);
+        assert!(end.contains("message_stop"), "收尾应发 message_stop: {end}");
+    }
+
+    /// 全程没有推理增量、只有完成项里带了摘要文本的上游，整段补发成一个思考块。
+    #[test]
+    fn responses_reasoning_only_in_done_item_is_emitted_whole() {
+        let mut s = AnthropicStream::new("m");
+        let piece = s.push_responses(
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"whole thought"}]}}"#,
+        );
+        assert!(piece.contains("thinking_delta"));
+        assert!(piece.contains("whole thought"));
+        assert!(piece.contains("content_block_stop"));
+    }
+
+    /// 一次性 Responses 回复里的 reasoning 项要排在正文块前面。
+    #[test]
+    fn responses_response_puts_thinking_block_first() {
+        let src = json!({
+            "id": "resp_1",
+            "model": "m",
+            "output": [
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"need 408"}]},
+                {"type":"message","content":[{"type":"output_text","text":"408"}]}
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 5}
+        });
+        let out = responses_response_to_anthropic(&src, "m");
+        assert_eq!(out["content"][0]["type"], "thinking");
+        assert_eq!(out["content"][0]["thinking"], "need 408");
+        assert_eq!(out["content"][1]["type"], "text");
+        assert_eq!(out["content"][1]["text"], "408");
+    }
+
+    /// Chat 格式的 reasoning_content（流式增量与一次性回复）同样翻成 thinking 块。
+    #[test]
+    fn chat_reasoning_content_becomes_thinking_block() {
+        let mut s = AnthropicStream::new("m");
+        let piece = s.push_chat(
+            r#"{"choices":[{"delta":{"reasoning_content":"hmm "},"finish_reason":null}]}"#,
+        );
+        assert!(piece.contains("thinking_delta"), "流式 reasoning_content 应转成 thinking_delta: {piece}");
+        assert!(piece.contains("hmm "));
+        let text_piece = s.push_chat(
+            r#"{"choices":[{"delta":{"content":"pong"},"finish_reason":null}]}"#,
+        );
+        assert!(
+            text_piece.contains("\"index\":1"),
+            "正文块应排在思考块之后(1 号): {text_piece}"
+        );
+
+        let src = json!({
+            "id": "chatcmpl_1",
+            "model": "m",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "pong", "reasoning_content": "hmm"}
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+        });
+        let out = chat_response_to_anthropic(&src, "m");
+        assert_eq!(out["content"][0]["type"], "thinking");
+        assert_eq!(out["content"][0]["thinking"], "hmm");
+        assert_eq!(out["content"][1]["type"], "text");
     }
 
     #[test]

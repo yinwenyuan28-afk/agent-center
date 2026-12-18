@@ -124,6 +124,8 @@ CC Switch 把 `settings.json` 的键分成三类：关键字段、供应商独�
 
 例外是代理别名：`claude-opus-5` 不是上游的模型名，是我们写进 `settings.json` 让 Claude Code 查自己模型表的占位名。转换层若按别名路由、把它原样发去上游，上游会拿它当真实的 Claude 模型查套餐权益，报 `403 MODEL_NOT_IN_PLAN`（2026-12-18 在 CommandCode 上实际踩到：同令牌发 `deepseek/deepseek-v4.1-flash` 返回 200，发别名返回 403）。所以注入器写桥接文件时要把已经解析好的三档映射一并写进 `model_map`，转换层在独立进程里只看这个文件。
 
+回复方向同理，上游的推理内容要翻成 Anthropic `thinking` 块：Responses 的 reasoning 项与 `reasoning_summary_text.delta` 增量、Chat 的 `reasoning_content` 都要转，不然高推理档位下 Claude Code 界面在思考期间（数秒到数分钟）没有任何输出，看着像卡死。签名取空串即可，本机显示不校验它，下一轮历史里带回的 thinking 块转回上游时直接忽略。
+
 ### 代理模式的模型别名
 
 代理模式下写稳定的 `claude-*` 别名，不写上游真实模型名：
