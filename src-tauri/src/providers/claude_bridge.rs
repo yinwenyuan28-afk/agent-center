@@ -370,6 +370,20 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         );
     }
 
+    // 词元计数端点：Claude Code 在算上下文用量时可能调 POST /v1/messages/count_tokens。
+    // 翻译型上游没有这个端点（只有 Anthropic 官方有），回 404 会让客户端每次都报错重试；
+    // 本地按文字量估一个数返回，精度粗但够上下文管理用，不需要连上游。
+    if req.method == "POST"
+        && req.path.split('?').next() == Some("/v1/messages/count_tokens")
+    {
+        let payload: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        return write_json(
+            &mut stream,
+            200,
+            &json!({"input_tokens": estimate_input_tokens(&payload)}),
+        );
+    }
+
     if req.method != "POST" || !is_messages_path(&req.path) {
         return write_json(
             &mut stream,
@@ -442,17 +456,26 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         Route::Responses => to_responses_body(effective_ref),
         Route::Unsupported => unreachable!(),
     };
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(600))
-        .build();
-    let send = agent
+    // anthropic-version 用客户端带来的值（没有才用默认）：直通的 Messages
+    // 上游可能按版本决定行为，写死旧版本会让它走旧分支。
+    let anthropic_version = incoming_header(&req.headers, "anthropic-version")
+        .unwrap_or_else(|| "2023-06-01".to_string());
+    let mut send = upstream_agent()
         .post(&url)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json")
         .set("Accept-Encoding", "identity")
         .set("Authorization", &format!("Bearer {key}"))
         .set("x-api-key", &key)
-        .set("anthropic-version", "2023-06-01");
+        .set("anthropic-version", &anthropic_version);
+    // anthropic-beta 只在直通上游时转发：服务端分类检查要靠它与请求体的
+    // safeguards 字段配对（见官方 gateway 协议说明）。翻译型上游不认
+    // Anthropic 的 beta 语义，传过去也没用，还可能被严格的上游拒收。
+    if route == Route::Messages {
+        if let Some(beta) = incoming_header(&req.headers, "anthropic-beta") {
+            send = send.set("anthropic-beta", &beta);
+        }
+    }
     let text = match serde_json::to_string(&outbound) {
         Ok(t) => t,
         Err(e) => {
@@ -467,11 +490,21 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         Ok(resp) => forward_ok(&mut stream, resp, route, model, stream_mode),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&body)
-                .ok()
+            // 上游错误原样带回类型与消息：统一抹成 api_error 会让 Claude Code
+            // 把参数错误也当成服务端故障重试，真正的错因反而看不到。
+            let parsed = serde_json::from_str::<Value>(&body).ok();
+            let err_type = parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/error/type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("api_error")
+                .to_string();
+            let msg = parsed
+                .as_ref()
                 .and_then(|v| {
                     v.pointer("/error/message")
                         .or_else(|| v.pointer("/message"))
+                        .or_else(|| v.pointer("/detail"))
                         .and_then(|m| m.as_str())
                         .map(|s| s.to_string())
                 })
@@ -479,7 +512,7 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
             write_json(
                 &mut stream,
                 code,
-                &json!({"type":"error","error":{"type":"api_error","message":msg}}),
+                &json!({"type":"error","error":{"type":err_type,"message":msg}}),
             )
         }
         Err(e) => write_json(
@@ -649,6 +682,86 @@ fn is_messages_path(path: &str) -> bool {
     path == "/v1/messages" || path == "/messages"
 }
 
+/// 全进程共用的上游 HTTP 客户端。
+///
+/// 返回值：进程内唯一的 `ureq::Agent`（`OnceLock` 保证只建一次）。
+/// 设计意图：每个请求新建 Agent 会丢掉连接池，每次都要重新做一次
+/// TLS 握手才能连上上游。任务里请求又多又密（每轮对话、每次工具调用
+/// 检查都是一次请求），这笔握手开销累积起来很可观；共用一个 Agent
+/// 后连接可以复用。`ureq::Agent` 本身是线程安全的，各连接线程共用无碍。
+fn upstream_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(600))
+            .build()
+    })
+}
+
+/// 在请求头列表里按名字取第一个值（键名已在读取请求时统一转小写）。
+///
+/// 参数：`headers` 是 [`read_request`] 读到的头列表，`name` 是小写键名。
+/// 返回值：找到返回其值副本，没有返回 `None`。
+fn incoming_header(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+}
+
+/// 本地估算一次请求的输入词元数，供 `/v1/messages/count_tokens` 端点用。
+///
+/// 参数：`payload` 是 count_tokens 请求体（含 system / messages / tools）。
+/// 返回值：估算的输入词元数，至少 1。
+///
+/// 设计意图：翻译型上游没有 count_tokens 接口，客户端问用量时只能本地估。
+/// 估法：system 与 messages 里所有字符串的字符数，ASCII 字符按 4 个顶 1 个
+/// 词元、非 ASCII（如中文）按 1 个字符顶 1 个词元，再加上 tools 定义本身
+/// 的字符数（工具定义也要计入上游输入）。这只是粗估，给上下文管理定个
+/// 量级用，不追求精确。
+fn estimate_input_tokens(payload: &Value) -> u64 {
+    fn weighted_chars(text: &str) -> f64 {
+        text.chars()
+            .map(|c| if c.is_ascii() { 0.25 } else { 1.0 })
+            .sum()
+    }
+    fn collect_strings(value: &Value, out: &mut String) {
+        match value {
+            Value::String(s) => out.push_str(s),
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    collect_strings(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut weighted = 0.0f64;
+    let mut text = String::new();
+    for key in ["system", "messages"] {
+        if let Some(v) = payload.get(key) {
+            text.clear();
+            collect_strings(v, &mut text);
+            weighted += weighted_chars(&text);
+        }
+    }
+    if let Some(tools) = payload.get("tools") {
+        let serialized = serde_json::to_string(tools).unwrap_or_default();
+        weighted += weighted_chars(&serialized);
+    }
+    let estimated = weighted.ceil() as u64;
+    if estimated == 0 {
+        1
+    } else {
+        estimated
+    }
+}
+
 fn incoming_key(headers: &[(String, String)]) -> String {
     for (k, v) in headers {
         if k == "x-api-key" {
@@ -695,6 +808,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Incoming>> {
     let path = parts.next().unwrap_or("").to_string();
     let mut headers = Vec::new();
     let mut content_length = 0usize;
+    let mut chunked = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -702,30 +816,123 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Incoming>> {
             if key == "content-length" {
                 content_length = val.parse().unwrap_or(0);
             }
+            if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
             headers.push((key, val));
         }
     }
-    if content_length > 20 * 1024 * 1024 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "请求体过大",
-        ));
-    }
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_length {
-        let n = stream.read(&mut tmp)?;
-        if n == 0 {
-            break;
+    // 分块编码（Transfer-Encoding: chunked）的请求没有 Content-Length：
+    // 按旧逻辑读会得到空 body、整条请求被当坏 JSON 拒掉。Claude Code
+    // 本身发定长 body，但其它客户端/代理会分块发，这里一并认了。
+    let body = if chunked {
+        read_chunked_body(stream, buf[header_end + 4..].to_vec())?
+    } else {
+        if content_length > 20 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "请求体过大",
+            ));
         }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(content_length);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        body
+    };
     Ok(Some(Incoming {
         method,
         path,
         headers,
         body,
     }))
+}
+
+/// 解码一具分块编码（chunked）的请求体。
+///
+/// 参数：
+/// - `stream`：已连上的客户端连接，用来在缓冲数据不够时继续读。
+/// - `initial`：读请求头时顺带读进来的、头后面的字节（可能已有整块数据）。
+///
+/// 返回值：解码后的完整请求体。超过 20MB 上限或中途断流时返回错误。
+///
+/// 设计意图：分块编码的格式是「长度行（十六进制，可带扩展）+ 数据 +
+/// CRLF」反复出现，最后以一个 0 长度块收尾。解码时维护一个可增长的
+/// 缓冲区和消费位置，数据不够就从连接继续读；结尾块后面的尾随头不
+/// 需要消费，因为本桥接回完响应就关连接。
+fn read_chunked_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    const MAX_BODY: usize = 20 * 1024 * 1024;
+    let mut body: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 8192];
+    loop {
+        // 找长度行的结尾，没有就继续读。
+        let line_end = loop {
+            if let Some(rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "分块请求体中途结束",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > MAX_BODY + 2 * 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "请求体过大",
+                ));
+            }
+        };
+        let size_text = String::from_utf8_lossy(&buf[pos..line_end]).to_string();
+        let size_str = size_text.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "分块大小读不了")
+        })?;
+        pos = line_end + 2;
+        if size == 0 {
+            break;
+        }
+        if body.len() + size > MAX_BODY {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "请求体过大",
+            ));
+        }
+        while buf.len() < pos + size {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "分块请求体中途结束",
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        body.extend_from_slice(&buf[pos..pos + size]);
+        pos += size;
+        // 跳过数据后面的 CRLF（缓冲不够就再读一点；读不到就当结束）。
+        while buf.len() < pos + 2 {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if buf[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if buf.get(pos) == Some(&b'\n') {
+            pos += 1;
+        }
+    }
+    Ok(body)
 }
 
 fn find_sep(buf: &[u8]) -> Option<usize> {
@@ -795,6 +1002,101 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
+/// 从 Anthropic 请求体里读出用户设的思考档位原始值。
+///
+/// 参数：`src` 是翻译前的 Anthropic Messages 请求体。
+/// 返回值：档位字符串（如 `low` / `high` / `none`），读不到时返回 `None`。
+///
+/// 取值顺序：先看 `output_config.effort`（Claude Code 2.1.x 把用户档位
+/// 放这里，例如 `--effort low` 或 `/effort` 菜单选的结果，原样发成
+/// `{"effort": "low"}`）；没有时看 `thinking` 字段：`disabled` 记为 `none`，
+/// `enabled` 带 `budget_tokens` 时按预算分档（≤512 给 `minimal`、
+/// ≤2048 给 `low`、≤8192 给 `medium`、≤32768 给 `high`、再高给 `xhigh`，
+/// 这是粗分档，只对没有 output_config 的老客户端有意义）；`adaptive`
+/// 本身不携带档位，没有 output_config 时返回 `None`（由上游默认）。
+fn request_effort(src: &Value) -> Option<String> {
+    if let Some(effort) = src
+        .pointer("/output_config/effort")
+        .and_then(|v| v.as_str())
+    {
+        let effort = effort.trim().to_ascii_lowercase();
+        if !effort.is_empty() {
+            return Some(effort);
+        }
+    }
+    let thinking = src.get("thinking")?;
+    match thinking.get("type").and_then(|v| v.as_str()) {
+        Some("disabled") => Some("none".to_string()),
+        Some("enabled") => {
+            let budget = thinking
+                .get("budget_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let effort = match budget {
+                0..=512 => "minimal",
+                513..=2048 => "low",
+                2049..=8192 => "medium",
+                8193..=32768 => "high",
+                _ => "xhigh",
+            };
+            Some(effort.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// 把档位原始值翻成 OpenAI Responses 的 `reasoning` 参数。
+///
+/// 参数：`src` 是翻译前的 Anthropic 请求体。
+/// 返回值：`{"effort": ..., "summary": "auto"}` 形式的 JSON；没有可用的
+/// 档位（未设、或值不在标准档位里如 `auto` / `ultracode`）时返回 `None`
+/// 表示不带该字段、由上游使用自己的默认档位。
+///
+/// 设计意图：Responses 方向的档位枚举是实测过的标准值
+/// （`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`，
+/// 传表外的值如 `off` 会被上游以 400 拒绝，所以表外一律不传）；
+/// `summary: "auto"` 让严格按标准的上游也愿意发推理摘要增量，
+/// 没有它部分上游只给正文不给思考过程。
+fn responses_reasoning(src: &Value) -> Option<Value> {
+    let effort = request_effort(src)?;
+    let mapped = match effort.as_str() {
+        "none" | "off" | "disabled" => "none",
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => return None,
+    };
+    if mapped == "none" {
+        Some(json!({"effort": mapped}))
+    } else {
+        Some(json!({"effort": mapped, "summary": "auto"}))
+    }
+}
+
+/// 把档位原始值翻成 OpenAI Chat 的 `reasoning_effort` 参数值。
+///
+/// 参数：`src` 是翻译前的 Anthropic 请求体。
+/// 返回值：`low` / `medium` / `high` 之一；没有可用档位或用户关掉思考时
+/// 返回 `None` 表示不带该字段。
+///
+/// 设计意图：Chat 方向的标准档位只有低/中/高三档，所以 `xhigh` / `max`
+/// 压到 `high`、`minimal` 抬到 `low`。关思考时不传字段而不是传 `none`：
+/// 老一些的上游不认 `none` 这个值，带了会整条请求被拒；不传则走上游
+/// 默认行为，代价是这种上游关不掉思考，但至少请求能成功。
+fn chat_reasoning_effort(src: &Value) -> Option<String> {
+    let effort = request_effort(src)?;
+    let mapped = match effort.as_str() {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" | "xhigh" | "max" => "high",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
 /// Anthropic Messages 请求 → OpenAI Chat Completions 请求。
 pub fn to_chat_body(src: &Value) -> Value {
     let mut messages = Vec::new();
@@ -844,7 +1146,62 @@ pub fn to_chat_body(src: &Value) -> Value {
     if let Some(choice) = src.get("tool_choice") {
         out.insert("tool_choice".into(), chat_tool_choice(choice));
     }
+    if let Some(effort) = chat_reasoning_effort(src) {
+        out.insert("reasoning_effort".into(), Value::String(effort));
+    }
     Value::Object(out)
+}
+
+/// 把 Anthropic 的 `image` 块翻成 Chat 形式的 `image_url` 段。
+///
+/// 参数：`block` 是内容数组里 `type == "image"` 的一项。
+/// 返回值：翻好的段；来源不是 base64 内嵌或 url 直链（读不到数据）时返回 `None`。
+///
+/// 设计意图：Anthropic 图片块是 `{source: {type: "base64", media_type, data}}`，
+/// Chat 形式只认 `{"type": "image_url", "image_url": {"url": ...}}`，
+/// base64 数据要拼成 `data:` URI。此前图片块在翻译时被直接跳过：
+/// 纯图片的一条用户消息甚至会整条消失（既没有文本也没有图片）。
+fn chat_image_part(block: &Value) -> Option<Value> {
+    let source = block.get("source")?;
+    let url = match source.get("type").and_then(|v| v.as_str()) {
+        Some("base64") => {
+            let media = source
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/png");
+            let data = source.get("data").and_then(|v| v.as_str())?;
+            format!("data:{media};base64,{data}")
+        }
+        Some("url") => source.get("url").and_then(|v| v.as_str())?.to_string(),
+        _ => return None,
+    };
+    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
+/// 把攒下的用户内容段发成一条 user 消息并发射后清空。
+///
+/// 参数：`out` 是正在组装的 Chat 消息列表，`parts` 是按顺序攒下的
+/// 文本段与图片段。
+/// 只有一段纯文本时发字符串内容（与原有行为一致、上游都认）；
+/// 其余情况（多段、含图片）发 parts 数组。
+fn push_user_parts(out: &mut Vec<Value>, parts: &mut Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if parts.len() == 1 && parts[0].get("type").and_then(|v| v.as_str()) == Some("text") {
+        let text = parts[0]
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        parts.clear();
+        out.push(json!({"role": "user", "content": text}));
+        return;
+    }
+    out.push(json!({
+        "role": "user",
+        "content": Value::Array(std::mem::take(parts))
+    }));
 }
 
 fn push_chat_message(out: &mut Vec<Value>, msg: &Value) {
@@ -882,24 +1239,43 @@ fn push_chat_message(out: &mut Vec<Value>, msg: &Value) {
         return;
     }
     if let Some(blocks) = content.as_array() {
-        let mut text_parts = Vec::new();
+        let mut user_parts: Vec<Value> = Vec::new();
         for block in blocks {
             let ty = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if ty == "tool_result" {
+                // 先把前面攒的用户内容发出去，tool 消息排在它后面，
+                // 不调换同一条 Anthropic 消息里内容块的先后顺序。
+                push_user_parts(out, &mut user_parts);
+                let result_content = block.get("content").unwrap_or(&Value::Null);
                 out.push(json!({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id").cloned().unwrap_or(Value::String(String::new())),
-                    "content": flatten_text(block.get("content").unwrap_or(&Value::Null))
+                    "content": flatten_text(result_content)
                 }));
+                // 工具结果里可能带图片（如截图工具）：文本归 tool 消息，
+                // 图片单独发成紧跟其后的一条 user 消息，模型才看得到。
+                if let Some(inner) = result_content.as_array() {
+                    let images: Vec<Value> = inner
+                        .iter()
+                        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+                        .filter_map(chat_image_part)
+                        .collect();
+                    if !images.is_empty() {
+                        out.push(json!({"role": "user", "content": Value::Array(images)}));
+                    }
+                }
             } else if ty == "text" {
                 if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                    text_parts.push(t.to_string());
+                    user_parts.push(json!({"type": "text", "text": t}));
+                }
+            } else if ty == "image" {
+                if let Some(part) = chat_image_part(block) {
+                    user_parts.push(part);
                 }
             }
         }
-        if !text_parts.is_empty() {
-            out.push(json!({"role":"user","content":text_parts.join("")}));
-        } else if blocks.is_empty() {
+        push_user_parts(out, &mut user_parts);
+        if blocks.is_empty() {
             out.push(json!({"role":"user","content":""}));
         }
         return;
@@ -916,6 +1292,21 @@ fn chat_tool_choice(choice: &Value) -> Value {
         }),
         Some("none") => json!("none"),
         _ => json!("auto"),
+    }
+}
+
+/// 把工具调用参数规整成 JSON 字符串。
+///
+/// 参数：`value` 是上游给的 arguments 值，大多数上游发字符串，
+/// 个别发已解析的对象。
+/// 返回值：字符串原样返回；对象/数组序列化成字符串；空值给 `"{}"`。
+/// 设计意图：下游（Anthropic 侧组装 tool_use 的 input、或再次转回
+/// 工具调用时）都按字符串处理，对象形状直接 `.as_str()` 取值会整段丢失。
+fn function_call_arguments(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => "{}".to_string(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
     }
 }
 
@@ -951,18 +1342,21 @@ pub fn chat_response_to_anthropic(src: &Value, fallback_model: &str) -> Value {
             }));
         }
     }
-    if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
-        if !text.is_empty() {
-            blocks.push(json!({"type":"text","text":text}));
-        }
+    // content 既可能是纯字符串，也可能是 parts 数组（少数上游按段返回），
+    // 两种都用 flatten_text 拼出文本；只认字符串会把数组形态的整段回复丢掉。
+    let text = flatten_text(message.get("content").unwrap_or(&Value::Null));
+    if !text.is_empty() {
+        blocks.push(json!({"type":"text","text":text}));
     }
     if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
         for call in calls {
-            let args = call
+            let args_value = call
                 .pointer("/function/arguments")
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}");
-            let input = serde_json::from_str::<Value>(args).unwrap_or(json!({"raw": args}));
+                .cloned()
+                .unwrap_or(json!("{}"));
+            let args = function_call_arguments(&args_value);
+            let input = serde_json::from_str::<Value>(&args)
+                .unwrap_or_else(|_| json!({"raw": args.clone()}));
             blocks.push(json!({
                 "type": "tool_use",
                 "id": call.get("id").cloned().unwrap_or(json!("call")),
@@ -1019,6 +1413,62 @@ fn stop_reason(finish: &str) -> &'static str {
     }
 }
 
+/// Anthropic 的 `tool_choice` → Responses 的 `tool_choice`。
+///
+/// 参数：`choice` 是 Anthropic 请求体里的 `tool_choice` 对象
+/// （`auto` / `any` / `none` / 指定工具名四种）。
+/// 返回值：Responses 形式的工具选择：字符串允许自动或强制，
+/// 指定工具时是扁平的 `{"type": "function", "name": ...}`。
+///
+/// 设计意图：Chat 形式（`{"type": "function", "function": {"name"}}`）
+/// 与 Responses 形式不同套，直接复用 Chat 的转换会让上游解析失败或
+/// 当成未知值忽略，强制调用工具的约束就静默失效了。与
+/// [`chat_tool_choice`] 是同一张映射表，只是出口形状不同。
+fn responses_tool_choice(choice: &Value) -> Value {
+    match choice.get("type").and_then(|v| v.as_str()) {
+        Some("any") => json!("required"),
+        Some("tool") => json!({
+            "type": "function",
+            "name": choice.get("name").and_then(|v| v.as_str()).unwrap_or("")
+        }),
+        Some("none") => json!("none"),
+        _ => json!("auto"),
+    }
+}
+
+/// 把 Chat 形式的消息内容（字符串或 parts 数组）换成 Responses 的内容形式。
+///
+/// 参数：`content` 是 [`push_chat_message`] 产出的 Chat 消息 content。
+/// 返回值：纯文本时原样返回字符串（Responses 接受字符串简写）；
+/// parts 数组时逐段翻译：`text` → `input_text`、`image_url` → `input_image`。
+///
+/// 设计意图：图片块在 Chat 形式里是 `image_url` 段、Responses 形式里是
+/// `input_image` 段，形状对不上就直传的话上游会把图片当未知段忽略，
+/// 用户发给模型看的图片就这么悄悄丢了。
+fn responses_content_parts(content: &Value) -> Value {
+    let Some(parts) = content.as_array() else {
+        return content.clone();
+    };
+    let converted: Vec<Value> = parts
+        .iter()
+        .filter_map(|part| match part.get("type").and_then(|v| v.as_str()) {
+            Some("text") => Some(json!({
+                "type": "input_text",
+                "text": part.get("text").cloned().unwrap_or(Value::String(String::new()))
+            })),
+            Some("image_url") => Some(json!({
+                "type": "input_image",
+                "image_url": part
+                    .pointer("/image_url/url")
+                    .cloned()
+                    .unwrap_or(Value::String(String::new()))
+            })),
+            _ => None,
+        })
+        .collect();
+    Value::Array(converted)
+}
+
 /// Anthropic Messages 请求 → OpenAI Responses 请求。
 pub fn to_responses_body(src: &Value) -> Value {
     let chat = to_chat_body(src);
@@ -1057,7 +1507,7 @@ pub fn to_responses_body(src: &Value) -> Value {
             }
             input.push(json!({
                 "role": role,
-                "content": msg.get("content").cloned().unwrap_or(json!(""))
+                "content": responses_content_parts(msg.get("content").unwrap_or(&Value::Null))
             }));
         }
     }
@@ -1074,6 +1524,19 @@ pub fn to_responses_body(src: &Value) -> Value {
     }
     if let Some(stream) = src.get("stream") {
         out.insert("stream".into(), stream.clone());
+    }
+    // 温度类参数与 Chat 方向一致也要带：只在 Chat 方向保留的话，
+    // Responses 上游会用自己的默认温度，采样行为与用户设置脱节。
+    for key in ["temperature", "top_p"] {
+        if let Some(v) = src.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(reasoning) = responses_reasoning(src) {
+        out.insert("reasoning".into(), reasoning);
+    }
+    if let Some(choice) = src.get("tool_choice") {
+        out.insert("tool_choice".into(), responses_tool_choice(choice));
     }
     if let Some(tools) = chat.get("tools").and_then(|v| v.as_array()) {
         let converted: Vec<Value> = tools
@@ -1148,11 +1611,10 @@ pub fn responses_response_to_anthropic(src: &Value, fallback_model: &str) -> Val
                     blocks.push(json!({"type":"text","text":text.clone()}));
                 }
             } else if ty == "function_call" {
-                let args = item
-                    .get("arguments")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("{}");
-                let input = serde_json::from_str::<Value>(args).unwrap_or(json!({"raw": args}));
+                let args_value = item.get("arguments").cloned().unwrap_or(json!("{}"));
+                let args = function_call_arguments(&args_value);
+                let input = serde_json::from_str::<Value>(&args)
+                .unwrap_or_else(|_| json!({"raw": args.clone()}));
                 blocks.push(json!({
                     "type": "tool_use",
                     "id": item.get("call_id").cloned().unwrap_or(json!("call")),
@@ -1175,9 +1637,13 @@ pub fn responses_response_to_anthropic(src: &Value, fallback_model: &str) -> Val
             }
         }
     }
+    // 上游因输出上限截断时（status=incomplete）如实报 max_tokens，
+    // 不报 end_turn：客户端靠这个判断要不要续写，报错了会误以为已答完。
     let stop = if blocks.iter().any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
     {
         "tool_use"
+    } else if src.get("status").and_then(|v| v.as_str()) == Some("incomplete") {
+        "max_tokens"
     } else {
         "end_turn"
     };
@@ -1217,6 +1683,10 @@ struct AnthropicStream {
     index: u32,
     tools: BTreeMap<u64, ToolBuf>,
     closed: bool,
+    /// Chat 流式里已收到、但还没收尾的原因。Chat 上游在 finish_reason
+    /// 之后还会多发一个只带 usage 的块，此时先收尾会把用量定格在 0，
+    /// 所以等 `[DONE]` 再按这个原因收尾（见 push_chat）。
+    pending_stop: Option<&'static str>,
     input_tokens: u64,
     output_tokens: u64,
 }
@@ -1233,6 +1703,7 @@ impl AnthropicStream {
             index: 0,
             tools: BTreeMap::new(),
             closed: false,
+            pending_stop: None,
             input_tokens: 0,
             output_tokens: 0,
         }
@@ -1304,7 +1775,10 @@ impl AnthropicStream {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-            out.push_str(&self.close(stop_reason(reason)));
+            // 先记下原因不收尾：Chat 流式在 finish_reason 后面还会跟一个
+            // 只带 usage 的块，过早收尾会把回复的词元数定格在 0。
+            // 等 [DONE]（或发送方自己收尾的 finish）时再关。
+            self.pending_stop = Some(stop_reason(reason));
         }
         out
     }
@@ -1353,18 +1827,34 @@ impl AnthropicStream {
             return String::new();
         }
         if ty == "response.output_item.done" {
-            if v.pointer("/item/type").and_then(|t| t.as_str()) == Some("reasoning") {
-                if self.thinking_open {
-                    return self.close_thinking();
+            let item = v.pointer("/item").unwrap_or(&Value::Null);
+            match item.get("type").and_then(|t| t.as_str()) {
+                Some("reasoning") => {
+                    if self.thinking_open {
+                        return self.close_thinking();
+                    }
+                    // 全程没有增量、只在完成项里带了摘要文本的上游：整段补发成一个思考块。
+                    let text = reasoning_text_from_item(item);
+                    if !text.is_empty() {
+                        let mut out = self.ensure_thinking();
+                        out.push_str(&self.thinking_delta(&text));
+                        out.push_str(&self.close_thinking());
+                        return out;
+                    }
                 }
-                // 全程没有增量、只在完成项里带了摘要文本的上游：整段补发成一个思考块。
-                let text = reasoning_text_from_item(v.pointer("/item").unwrap_or(&Value::Null));
-                if !text.is_empty() {
-                    let mut out = self.ensure_thinking();
-                    out.push_str(&self.thinking_delta(&text));
-                    out.push_str(&self.close_thinking());
-                    return out;
+                Some("function_call") => {
+                    // 先登记工具调用，completed 没到（中途截断）时也不丢这次调用。
+                    let args_value = item.get("arguments").cloned().unwrap_or(json!("{}"));
+                    let args = function_call_arguments(&args_value);
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("call");
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    self.add_stream_tool(call_id, name, &args);
                 }
+                _ => {}
             }
             return String::new();
         }
@@ -1379,35 +1869,29 @@ impl AnthropicStream {
                 if let Some(items) = resp.get("output").and_then(|o| o.as_array()) {
                     for item in items {
                         if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
-                            let idx = self.tools.len() as u64;
-                            self.tools.insert(
-                                idx,
-                                ToolBuf {
-                                    id: item
-                                        .get("call_id")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("call")
-                                        .to_string(),
-                                    name: item
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    args: item
-                                        .get("arguments")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("{}")
-                                        .to_string(),
-                                },
-                            );
+                            // done 事件已登记过的按 call_id 跳过，避免同一调用出现两次。
+                            let args_value =
+                                item.get("arguments").cloned().unwrap_or(json!("{}"));
+                            let args = function_call_arguments(&args_value);
+                            let call_id = item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("call");
+                            let name =
+                                item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            self.add_stream_tool(call_id, name, &args);
                         }
                     }
                 }
             }
-            let reason = if self.tools.is_empty() {
-                "end_turn"
-            } else {
+            // incomplete 且没有工具调用多半是被输出上限截断，如实报 max_tokens。
+            let reason = if !self.tools.is_empty() {
                 "tool_use"
+            } else if ty == "response.incomplete" {
+                "max_tokens"
+            } else {
+                "end_turn"
             };
             return self.close(reason);
         }
@@ -1418,12 +1902,43 @@ impl AnthropicStream {
         if self.closed {
             return String::new();
         }
-        let reason = if self.tools.is_empty() {
-            "end_turn"
-        } else {
-            "tool_use"
-        };
+        let reason = self.pending_stop.unwrap_or_else(|| {
+            if self.tools.is_empty() {
+                "end_turn"
+            } else {
+                "tool_use"
+            }
+        });
+        self.pending_stop = None;
         self.close(reason)
+    }
+
+    /// 把一次 Responses 的 function_call 项登记进待发工具列表（按 call_id 去重）。
+    ///
+    /// 参数：
+    /// - `call_id`：上游的工具调用 ID；同一调用在 output_item.done 与
+    ///   completed 里会各出现一次，靠它认出同一次调用不重复登记。
+    /// - `name`：工具名。
+    /// - `args`：已规整好的参数 JSON 字符串（见 [`function_call_arguments`]）。
+    ///
+    /// 设计意图：工具只从 completed 的完整输出里取的话，上游中途
+    /// 截断（没等到 completed）时整次工具调用会丢。从 done 事件先登记，
+    /// completed 到达时按 call_id 跳过已登记的，两边都全时不重复。
+    fn add_stream_tool(&mut self, call_id: &str, name: &str, args: &str) {
+        if !call_id.is_empty()
+            && self.tools.values().any(|t| t.id == call_id)
+        {
+            return;
+        }
+        let idx = self.tools.len() as u64;
+        self.tools.insert(
+            idx,
+            ToolBuf {
+                id: call_id.to_string(),
+                name: name.to_string(),
+                args: args.to_string(),
+            },
+        );
     }
 
     /// 确保思考块（Anthropic `thinking` 内容块）已经打开：没开消息先开消息，
@@ -1896,8 +2411,162 @@ mod tests {
         let piece = s.push_chat(r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#);
         assert!(piece.contains("text_delta"));
         assert!(piece.contains("hi"));
-        let end = s.push_chat(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        // finish_reason 之后上游还会多发一个只带 usage 的块，等 [DONE] 再收尾，
+        // 收尾时的 output_tokens 应带上后面那个块给出的 7 而不是 0。
+        let finish = s.push_chat(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        assert!(!finish.contains("message_stop"), "没等到流结束不该先收尾: {finish}");
+        let _usage = s.push_chat(
+            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#,
+        );
+        let end = s.push_chat("[DONE]");
         assert!(end.contains("message_stop"));
         assert!(end.contains("end_turn"));
+        assert!(end.contains("\"output_tokens\":7"), "用量应包含收尾后块的值: {end}");
+    }
+
+    /// 档位翻译：Claude 的 effort 档位要落到上游参数上（Responses 原样标准档位、
+    /// 关思考翻成 none、Chat 压到低/中/高），没设或值表外时不带字段走上游默认。
+    #[test]
+    fn effort_translates_to_upstream_reasoning_params() {
+        let low = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": "low"},
+            "thinking": {"type": "adaptive"}
+        });
+        let responses = to_responses_body(&low);
+        assert_eq!(responses["reasoning"]["effort"], "low");
+        assert_eq!(responses["reasoning"]["summary"], "auto");
+        let chat = to_chat_body(&low);
+        assert_eq!(chat["reasoning_effort"], "low");
+
+        let maxed = json!({
+            "model": "m",
+            "messages": [],
+            "output_config": {"effort": "max"},
+            "thinking": {"type": "adaptive"}
+        });
+        assert_eq!(to_responses_body(&maxed)["reasoning"]["effort"], "max");
+        // Chat 只认低/中/高，max 压到 high。
+        assert_eq!(to_chat_body(&maxed)["reasoning_effort"], "high");
+
+        let disabled = json!({
+            "model": "m",
+            "messages": [],
+            "thinking": {"type": "disabled"}
+        });
+        assert_eq!(
+            to_responses_body(&disabled)["reasoning"]["effort"],
+            "none",
+            "关思考在 Responses 方向翻成 none"
+        );
+        assert!(
+            to_chat_body(&disabled).get("reasoning_effort").is_none(),
+            "关思考在 Chat 方向不带字段"
+        );
+
+        let unknown = json!({
+            "model": "m",
+            "messages": [],
+            "output_config": {"effort": "banana"}
+        });
+        assert!(
+            to_responses_body(&unknown).get("reasoning").is_none(),
+            "表外档位不传，免得整条请求被上游拒绝"
+        );
+    }
+
+    /// Responses 方向此前丢了 tool_choice 与温度参数：强制调用工具的约束
+    /// 要按 Responses 的扁平形状带过去，温度照原值带。
+    #[test]
+    fn responses_body_carries_tool_choice_and_sampling() {
+        let src = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.5,
+            "top_p": 0.9,
+            "tool_choice": {"type": "tool", "name": "echo"},
+            "tools": [{
+                "name": "echo",
+                "description": "Echo",
+                "input_schema": {"type": "object", "properties": {}}
+            }]
+        });
+        let out = to_responses_body(&src);
+        assert_eq!(out["temperature"], 0.5);
+        assert_eq!(out["top_p"], 0.9);
+        assert_eq!(out["tool_choice"]["type"], "function");
+        assert_eq!(out["tool_choice"]["name"], "echo");
+
+        let any_src = json!({
+            "model": "m",
+            "messages": [],
+            "tool_choice": {"type": "any"}
+        });
+        assert_eq!(to_responses_body(&any_src)["tool_choice"], "required");
+    }
+
+    /// 用户图片在翻译时不能被丢掉：Chat 方向拼成 data URI 的 image_url 段，
+    /// Responses 方向再翻成 input_image 段；纯图片的一条消息也不能整条消失。
+    #[test]
+    fn image_blocks_survive_translation() {
+        let src = json!({
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "看这张图"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+                ]
+            }]
+        });
+        let chat = to_chat_body(&src);
+        let content = chat["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+
+        let responses = to_responses_body(&src);
+        let parts = responses["input"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "input_text");
+        assert_eq!(parts[1]["type"], "input_image");
+        assert_eq!(parts[1]["image_url"], "data:image/png;base64,QUJD");
+
+        // 工具结果里的截图单独发成一条 user 图片消息，工具消息本身只带文字。
+        let with_shot = json!({
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {"type": "text", "text": "done"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "REVG"}}
+                    ]
+                }]
+            }]
+        });
+        let chat2 = to_chat_body(&with_shot);
+        assert_eq!(chat2["messages"][0]["role"], "tool");
+        assert_eq!(chat2["messages"][0]["content"], "done");
+        assert_eq!(chat2["messages"][1]["role"], "user");
+        assert_eq!(
+            chat2["messages"][1]["content"][0]["image_url"]["url"],
+            "data:image/jpeg;base64,REVG"
+        );
+    }
+
+    /// count_tokens 本地估算：ASCII 按 4 字符 1 词元，并计入工具定义。
+    #[test]
+    fn count_tokens_estimate_is_reasonable() {
+        let payload = json!({
+            "system": "abcd",
+            "messages": [{"role": "user", "content": "abcdefgh"}]
+        });
+        // 收集到的字符串共 16 个 ASCII 字符（system 4 + role 4 + 正文 8）→ 4 个词元
+        assert_eq!(estimate_input_tokens(&payload), 4);
+        // 空请求不返回 0（客户端拿 0 会当成没用量而乱了上下文判断）
+        assert_eq!(estimate_input_tokens(&json!({})), 1);
     }
 }

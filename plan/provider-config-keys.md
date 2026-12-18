@@ -126,6 +126,10 @@ CC Switch 把 `settings.json` 的键分成三类：关键字段、供应商独�
 
 回复方向同理，上游的推理内容要翻成 Anthropic `thinking` 块：Responses 的 reasoning 项与 `reasoning_summary_text.delta` 增量、Chat 的 `reasoning_content` 都要转，不然高推理档位下 Claude Code 界面在思考期间（数秒到数分钟）没有任何输出，看着像卡死。签名取空串即可，本机显示不校验它，下一轮历史里带回的 thinking 块转回上游时直接忽略。
 
+请求方向的思考档位也要转（2026-12-18 补）：Claude Code 把档位放在请求体 `output_config.effort` 里（实测 2.1.352，默认 `high`，另有 `effort-2025-11-24` beta 头）。桥接此前把这个字段连同 `thinking` 一起丢弃，上游永远走自己的默认档，界面上调 `/effort` 毫无作用。现在 Responses 方向翻成 `reasoning: {effort, summary: "auto"}`（标准档位 `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` 实测上游全收，`off` 会被 400 拒绝所以关思考翻 `none`；表外值如 `ultracode` 不传），Chat 方向翻成 `reasoning_effort` 并压到低/中/高三档。没有 `output_config` 时看 `thinking` 字段：`disabled` 记为关、`enabled` 按 `budget_tokens` 粗分档。
+
+同批修的还有：上游 HTTP 客户端进程内只建一个、复用连接（此前每请求新建，白付 TLS 握手）；Responses 方向补带 `tool_choice`（扁平形状）、`temperature`、`top_p`；用户与工具结果里的图片块翻成 Chat `image_url` / Responses `input_image`（此前直接丢弃，纯图片消息整条消失；document 文档块仍不支持）；Chat 流式等 `[DONE]` 再收尾以免 usage 还没到就定格为 0；工具调用从 `output_item.done` 事件登记并与 completed 按调用 ID 去重（此前截断时整次调用丢失）；上游因上限截断如实报 `max_tokens`；上游错误类型与消息原样透传；直通 Messages 的上游转发客户端的 `anthropic-beta` 与 `anthropic-version`；`count_tokens` 端点本地估算（翻译型上游没有这个接口，估算口径见代码）；请求体支持分块编码。
+
 ### 代理模式的模型别名
 
 代理模式下写稳定的 `claude-*` 别名，不写上游真实模型名：
