@@ -41,6 +41,9 @@ fn read_description(skill_md: &Path) -> String {
         return String::new();
     };
 
+    // Windows 编辑器可能写入 UTF-8 BOM，去掉后第一行的 `---` 才能识别
+    let text = text.trim_start_matches('\u{feff}');
+
     // 先截出 frontmatter 的正文部分
     let lines: Vec<&str> = text.lines().collect();
     let mut start = None;
