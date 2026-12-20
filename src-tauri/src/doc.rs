@@ -15,6 +15,31 @@
 //! 通用片段 —— 这样升级本工具不会改动任何一个已有映射，编辑通用文档也立刻
 //! 对所有 agent 生效。只有真的需要区别对待的 agent 才多一层合成。
 //!
+//! # § 段标签
+//!
+//! 母版用 `§` 行分段，分隔行上可以写标签，决定这一段给哪些 agent 看：
+//!
+//! ```text
+//! § id=fs-clean
+//! 文件系统保持干净：……
+//! § id=deepseek-mcp-codex agents=codex
+//! Use DeepSeek MCP instead of the system's subagents……
+//! § id=frontend-skills exclude=cursor
+//! 做前端时……
+//! ```
+//!
+//! - `id=`：段的名字，报错和 `doc list` 用它指段
+//! - `agents=a,b`：白名单，只有名单里的 agent 看得到
+//! - `exclude=a,b`：黑名单，名单里的 agent 看不到
+//!
+//! 都不写就是全体可见；`agents` 和 `exclude` 不能同时写，和 skill 的使用范围
+//! 是同一条规则。标签只留在母版里，合成产物上一律剥掉，agent 读到的还是
+//! 干净的 `§`；产物开头也不留分隔行，第一段读起来和加标签之前一样。
+//!
+//! 母版里只要出现过标签，所有 agent 都改读合成产物（哪怕某段对谁都可见，
+//! 也得有人把标签剥掉）；一个标签都没有的母版仍按上面「三层文件」的
+//! 老规矩走。标签写错时整次 sync 中止、不写任何文件。
+//!
 //! # 三条安全约定
 //!
 //! 1. 读取时文件不存在不算错误，返回 exists=false 让界面引导创建
@@ -54,9 +79,9 @@ pub struct DocContent {
 pub struct ComposeOutcome {
     /// 哪个 agent
     pub agent: String,
-    /// 做了什么：`none` / `created` / `updated` / `removed` / `skipped` / `error`
+    /// 做了什么：`none` / `uptodate` / `created` / `updated` / `removed` / `skipped` / `error`
     pub action: String,
-    /// 合成文件路径（`~` 形式）。没有专用片段时为空
+    /// 合成文件路径（`~` 形式）。不需要合成时为空；出错时指向出错的那个文件
     pub path: Option<String>,
     /// 人话说明
     pub message: String,
@@ -106,17 +131,36 @@ pub fn has_specific(agent: &str) -> bool {
 
 /// 某个 agent 实际要读的源文件。
 ///
-/// 有专用片段 → 合成产物；没有 → 通用母版。
+/// 需要合成（见 [`needs_composed`]）→ 合成产物；否则 → 通用母版。
 ///
 /// 返回路径不代表文件一定存在：合成产物要跑过 [`compose_one`] 才有。
-/// 调用方（`config::resolved_mappings`）拿到它交给 `link::sync_one`，
-/// 而 sync 自己会处理"源文件不存在"。
+/// 调用方拿到它交给 `link::sync_one`，而 sync 自己会处理"源文件不存在"。
 pub fn effective_source(agent: &str) -> PathBuf {
-    if has_specific(agent) {
+    source_for(&Master::load(), agent)
+}
+
+/// [`effective_source`] 的内部实现：母版由调用方读好传进来。
+///
+/// `resolved_mappings` 要给每个 agent 各算一次源文件，抽出来让它一轮只
+/// 读一次母版，不必每个 agent 重新读盘解析。
+pub fn source_for(master: &Master, agent: &str) -> PathBuf {
+    if needs_composed(master, agent) {
         composed_path(agent)
     } else {
         doc_path()
     }
+}
+
+/// 这个 agent 需不需要合成产物。
+///
+/// 两种情况需要：有专用片段；或者母版对它不能原文照用 —— 有段被排除，
+/// 或者分隔行上带了要剥掉的标签。都不满足就和加标签之前一样，
+/// 直接链接母版，不多一层文件。
+///
+/// 母版标签写错时按「不需要」算：这时合成那一轮会整次报错中止，
+/// 轮不到建链接，这里只要给只读的界面一个不出错的路径。
+pub fn needs_composed(master: &Master, agent: &str) -> bool {
+    has_specific(agent) || matches!(master.common_for(agent), Common::Filtered(_))
 }
 
 /// 读取母版内容。
@@ -145,7 +189,14 @@ fn read_at(path: &std::path::Path) -> anyhow::Result<DocContent> {
 }
 
 /// 覆盖写入母版。父目录不存在时自动创建。
+///
+/// 写之前先验一遍 § 标签（语法 + agent 名）。写错标签的母版会让整次 sync
+/// 中止，那就不如别让它上盘：界面上保存失败时草稿还在输入框里，
+/// 改一行再存就行。
 pub fn write(content: &str) -> RunResult {
+    if let Some(msg) = check_master(content) {
+        return RunResult::failure(1, format!("未保存，母版 § 标签有错。{msg}"));
+    }
     write_at(&doc_path(), content, "已保存")
 }
 
@@ -177,7 +228,7 @@ pub fn specific_write(agent: &str, content: &str) -> RunResult {
             let _ = std::fs::remove_file(&composed);
         }
         return RunResult::success(format!(
-            "已取消 {agent} 的专用片段{backup_note}；下次同步会改用通用母版"
+            "已取消 {agent} 的专用片段{backup_note}；下次同步会改回只读通用部分（母版里它看得到的段）"
         ));
     }
 
@@ -244,6 +295,427 @@ pub fn create(content: &str) -> RunResult {
     write(content)
 }
 
+// ---- § 段：解析与过滤 ----
+//
+// 这一段全是纯函数：只看传进来的文本，不读盘、不查配置。
+// 真实流程里读盘的入口统一走下面的 [`Master`]。
+
+/// 母版里的一个 § 段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// 段 id（分隔行上的 `id=`）。没写就是 None
+    pub id: Option<String>,
+    /// 白名单（`agents=`）。None 表示没写这一项
+    pub agents: Option<Vec<String>>,
+    /// 黑名单（`exclude=`）。None 表示没写这一项
+    pub exclude: Option<Vec<String>>,
+    /// 分隔行剥掉标签后的样子：`§` 加它原来的换行符。
+    /// 文件开头没有分隔行时为空串
+    pub separator: String,
+    /// 段正文：分隔行之后到下一个分隔行之前的全部行，换行符原样保留
+    pub body: String,
+    /// 分隔行（首段是它的第一行）在文件里的行号，从 1 开始，报错时指位用
+    pub line: usize,
+}
+
+impl Segment {
+    /// 给人看的段名：写了 `id` 就用 id，没写就用起始行号。
+    pub fn display_name(&self) -> String {
+        match &self.id {
+            Some(id) => format!("id={id}"),
+            None => format!("第 {} 行起的段", self.line),
+        }
+    }
+
+    /// 分隔行上有没有写任何标签。
+    fn tagged(&self) -> bool {
+        self.id.is_some() || self.agents.is_some() || self.exclude.is_some()
+    }
+}
+
+/// 这个 agent 能不能看到这一段。
+///
+/// 规则和 skill 的使用范围一致：写了 `agents` 就只有名单里的看得到，
+/// 写了 `exclude` 就名单里的看不到，都没写 = 大家都看得到。
+pub fn segment_visible(seg: &Segment, agent: &str) -> bool {
+    if let Some(list) = &seg.agents {
+        return list.iter().any(|a| a == agent);
+    }
+    if let Some(list) = &seg.exclude {
+        return !list.iter().any(|a| a == agent);
+    }
+    true
+}
+
+/// 分隔行上的三个标签，解析后的样子。没写的键是 None。
+struct TagLine {
+    id: Option<String>,
+    agents: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+/// 解析分隔行上 `§` 后面那串标签。
+///
+/// 长这样：`§ id=fs-clean agents=zcode,pi`。`§` 之后按空白切成若干
+/// `key=value`，键只认 `id` / `agents` / `exclude`。
+///
+/// 只管语法：键名、空值、同一个键写两次、黑白名单同时写。agent 名对不对
+/// 要查注册表和用户配置，留给 [`check_agent_names`]。
+///
+/// 参数 `rest` 是 `§` 之后、换行符之前的文本；`line` 是行号，报错时指位用。
+fn parse_tags(rest: &str, line: usize) -> Result<TagLine, String> {
+    let mut tags = TagLine {
+        id: None,
+        agents: None,
+        exclude: None,
+    };
+
+    for token in rest.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(format!(
+                "第 {line} 行：`{token}` 应写成 key=value（可用键：id / agents / exclude）"
+            ));
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("第 {line} 行：`{key}=` 后面是空的"));
+        }
+
+        match key {
+            "id" => {
+                if tags.id.replace(value.to_string()).is_some() {
+                    return Err(format!("第 {line} 行：`id` 写了两次"));
+                }
+            }
+            "agents" | "exclude" => {
+                // 名单用逗号分开。同一个名字写两遍不算错，留一个就行；
+                // 空项（多打了逗号）算错，否则 `a,,b` 会被悄悄当成 `a,b`
+                let mut list: Vec<String> = Vec::new();
+                for name in value.split(',') {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        return Err(format!(
+                            "第 {line} 行：`{key}=` 的名单里有空项，多半是多打了一个逗号"
+                        ));
+                    }
+                    if !list.iter().any(|x| x == name) {
+                        list.push(name.to_string());
+                    }
+                }
+                let slot = if key == "agents" {
+                    &mut tags.agents
+                } else {
+                    &mut tags.exclude
+                };
+                if slot.replace(list).is_some() {
+                    return Err(format!("第 {line} 行：`{key}` 写了两次"));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "第 {line} 行：不认识的标签键 `{key}`（可用键：id / agents / exclude）"
+                ));
+            }
+        }
+    }
+
+    if tags.agents.is_some() && tags.exclude.is_some() {
+        return Err(format!(
+            "第 {line} 行：`agents` 和 `exclude` 不能同时写，只选一种限制"
+        ));
+    }
+
+    Ok(tags)
+}
+
+/// 把母版内容切成 § 段。只看语法，不查 agent 名。
+///
+/// 判定规则：一行去掉行首空白后以 `§` 开头，就是分隔行、也是下一段的开头；
+/// 其余行都归当前段。文件开头没有分隔行时，开头的内容算第一段（没有标签）——
+/// 存量母版就是这种「正文在前、§ 在段间」的写法，得兼容。
+///
+/// 所以正文里不要让某一行以 `§` 开头，否则会被当成分隔行。
+///
+/// 参数 `content` 是母版全文。返回按文件顺序排好的段；每个标签错误都带行号。
+pub fn parse_segments(content: &str) -> Result<Vec<Segment>, String> {
+    // 文件开头的 BOM 不算内容。不剥掉的话「BOM + §」这一行认不出来
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+    let mut segments: Vec<Segment> = Vec::new();
+    // 见过的 id → 它所在的行号，查重复用
+    let mut seen_ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for (idx, line) in content.split_inclusive('\n').enumerate() {
+        let line_no = idx + 1;
+        let (text, eol) = split_line(line);
+        let rest = text.trim_start();
+
+        if let Some(tags) = rest.strip_prefix('§') {
+            let tags = parse_tags(tags, line_no)?;
+            if let Some(id) = &tags.id {
+                if let Some(prev) = seen_ids.get(id) {
+                    return Err(format!(
+                        "第 {line_no} 行：id `{id}` 和第 {prev} 行的段重复了"
+                    ));
+                }
+                seen_ids.insert(id.clone(), line_no);
+            }
+            segments.push(Segment {
+                id: tags.id,
+                agents: tags.agents,
+                exclude: tags.exclude,
+                separator: format!("§{eol}"),
+                body: String::new(),
+                line: line_no,
+            });
+        } else {
+            // 第一段前面没有分隔行：遇到第一行正文时才建它
+            if segments.is_empty() {
+                segments.push(Segment {
+                    id: None,
+                    agents: None,
+                    exclude: None,
+                    separator: String::new(),
+                    body: String::new(),
+                    line: line_no,
+                });
+            }
+            segments.last_mut().expect("刚建过第一段").body.push_str(line);
+        }
+    }
+
+    Ok(segments)
+}
+
+/// 把 `split_inclusive('\n')` 切出来的一行拆成「行内容」和「行尾」。
+///
+/// 行尾只可能是 `\n`、`\r\n` 或者空（文件最后一行没有换行符）。
+/// 两者分开给，是为了让过滤后的产物能把行尾原样接回去：
+/// 母版是 CRLF 就还是 CRLF，不因为过了我们一遍就被改成 LF。
+fn split_line(line: &str) -> (&str, &str) {
+    let text = line.trim_end_matches(['\r', '\n']);
+    (text, &line[text.len()..])
+}
+
+/// 校验标签里的 agent 名是不是我们认识的。
+///
+/// 参数 `segments` 是切好的段；`known` 是认得的名字。名单由调用方传入，
+/// 这样单元测试不用去读真实的配置文件。
+fn check_agent_names(segments: &[Segment], known: &[String]) -> Result<(), String> {
+    for seg in segments {
+        // 黑白名单不能同时写，所以两个里最多有一个有值
+        let Some(list) = seg.agents.as_ref().or(seg.exclude.as_ref()) else {
+            continue;
+        };
+        for name in list {
+            if !known.iter().any(|k| k == name) {
+                return Err(format!(
+                    "第 {} 行：不认识的 agent `{name}`（可用：{}）",
+                    seg.line,
+                    known.join(" / ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 把某个 agent 看得见的段拼回一份文档。
+///
+/// 分隔行只留 `§`，标签全部剥掉；正文一个字符都不动。
+/// 没有任何标签、所有段都可见时，拼出来的就是原文。
+///
+/// 产物开头不留分隔行：母版以 `§ id=…` 打头时，那一行前面没有任何内容，
+/// 分不了任何东西，留在产物里只会让 agent 读到的文件第一行是个光秃秃的 `§`。
+/// 去掉之后，第一段和加标签之前看到的完全一样。
+fn render_visible(segments: &[Segment], agent: &str) -> String {
+    let mut out = String::new();
+    for seg in segments {
+        if segment_visible(seg, agent) {
+            out.push_str(&seg.separator);
+            out.push_str(&seg.body);
+        }
+    }
+
+    // 只在母版带了标签时才动：没有标签的母版要原样返回，一个字节都不差
+    if segments.iter().any(Segment::tagged) {
+        let after_lead = out
+            .strip_prefix("§\r\n")
+            .or_else(|| out.strip_prefix("§\n"));
+        if let Some(rest) = after_lead {
+            out = rest.to_string();
+        }
+    }
+    out
+}
+
+/// 给一段母版文本和一个 agent 名，返回它该读的内容。纯函数，不读盘。
+///
+/// 只做语法检查、不查 agent 名，给单元测试和一次性核对用；
+/// 真实流程走 [`Master::common_for`]。
+///
+/// 参数 `content` 是母版全文，`agent` 是 agent 标识。
+/// 标签语法有错时返回带行号的说明。
+pub fn filter_for_agent(content: &str, agent: &str) -> Result<String, String> {
+    let segments = parse_segments(content)?;
+    Ok(render_visible(&segments, agent))
+}
+
+/// 母版对一个 agent 来说的「通用部分」该怎么来。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Common {
+    /// 直接用母版原文：母版里一个标签都没有
+    Raw,
+    /// 用这份过滤后的内容（段已按 agent 筛过，标签已剥掉）
+    Filtered(String),
+    /// 母版标签写错了。带着说明，这种情况下不得写任何文件
+    Broken(String),
+}
+
+/// 一次读盘 + 解析后的母版。
+///
+/// 同一轮操作里要给每个 agent 各算一次「它读到什么」，母版只该读一次、
+/// 解析一次，所以把结果装在这个结构里传下去。
+#[derive(Debug, Clone)]
+pub struct Master {
+    /// 母版原文。文件不存在时是空串
+    raw: String,
+    /// 切好的段。解析失败时为空
+    segments: Vec<Segment>,
+    /// 解析或校验失败的说明，带行号。没错时为 None
+    error: Option<String>,
+}
+
+impl Master {
+    /// 读母版并解析。
+    ///
+    /// 读不出来、标签写错都不返回 Err，记在 [`Master::error`] 里 ——
+    /// 调用方有只读的（界面显示现状），有要写盘的（合成），让它们各自决定怎么报。
+    pub fn load() -> Master {
+        let raw = match std::fs::read_to_string(doc_path()) {
+            Ok(s) => s,
+            // 母版还没建：不算错，专用片段可以单独合成
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Master {
+                    raw: String::new(),
+                    segments: Vec::new(),
+                    error: Some(format!("读母版失败：{e}")),
+                };
+            }
+        };
+        Master::from_content(raw, &known_agents())
+    }
+
+    /// 从一段文本构造，不读盘。`known` 是认得的 agent 名单。
+    fn from_content(raw: String, known: &[String]) -> Master {
+        match parse_and_validate(&raw, known) {
+            Ok(segments) => Master {
+                raw,
+                segments,
+                error: None,
+            },
+            Err(e) => Master {
+                raw,
+                segments: Vec::new(),
+                error: Some(e),
+            },
+        }
+    }
+
+    /// 母版原文。文件不存在时是空串。
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// 标签错误的说明。没错时为 None。
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// 切好的段。解析失败时为空。
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    /// 母版里有没有任何一段带了标签。
+    fn tagged(&self) -> bool {
+        self.segments.iter().any(Segment::tagged)
+    }
+
+    /// 这个 agent 读到的「通用部分」该怎么来。
+    pub fn common_for(&self, agent: &str) -> Common {
+        if let Some(e) = &self.error {
+            return Common::Broken(e.clone());
+        }
+        // 一个标签都没有：原文照用，和加这个功能之前完全一样。
+        // 只要有标签，哪怕这段对谁都可见，也得走合成把标签剥掉
+        if !self.tagged() {
+            return Common::Raw;
+        }
+        Common::Filtered(render_visible(&self.segments, agent))
+    }
+
+    /// 这个 agent 看不到的段名（见 [`Segment::display_name`]），按文件顺序。
+    pub fn excluded_for(&self, agent: &str) -> Vec<String> {
+        self.segments
+            .iter()
+            .filter(|s| !segment_visible(s, agent))
+            .map(Segment::display_name)
+            .collect()
+    }
+
+    /// 这个 agent 看得到的段数。解析失败时为 0。
+    pub fn included_count(&self, agent: &str) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| segment_visible(s, agent))
+            .count()
+    }
+}
+
+/// 标签里允许出现的 agent 名：注册表里的，加上用户在 `[[mappings]]` 里自己接的。
+///
+/// `resolved_mappings` 支持用户在配置里写注册表之外的 agent，标签里自然也
+/// 该能写它们，否则同一个名字在配置里合法、在母版里报错，没法解释。
+fn known_agents() -> Vec<String> {
+    let mut known: Vec<String> = crate::agents::ids().into_iter().map(str::to_owned).collect();
+    if let Ok(cfg) = Config::load() {
+        for m in &cfg.mappings {
+            if !known.contains(&m.agent) {
+                known.push(m.agent.clone());
+            }
+        }
+    }
+    known
+}
+
+/// 解析并校验一段母版文本：先查标签语法，再查 agent 名。
+///
+/// 参数 `content` 是母版全文，`known` 是认得的 agent 名单。
+/// 返回切好的段；任何一处不对都返回带行号的说明。
+fn parse_and_validate(content: &str, known: &[String]) -> Result<Vec<Segment>, String> {
+    parse_segments(content).and_then(|segs| check_agent_names(&segs, known).map(|_| segs))
+}
+
+/// 写母版之前过一遍标签：语法 + agent 名。有问题返回说明，没问题返回 None。
+fn check_master(content: &str) -> Option<String> {
+    parse_and_validate(content, &known_agents()).err()
+}
+
+/// 从一轮合成结果里挑出错误说明，重复的只留一条。
+///
+/// 母版标签写错时每个 agent 都会报同一句，逐条打印只是刷屏。
+pub fn error_messages(outcomes: &[ComposeOutcome]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for o in outcomes {
+        if o.action == "error" && !out.contains(&o.message) {
+            out.push(o.message.clone());
+        }
+    }
+    out
+}
+
 /// 把「通用 + 专用」拼成一份完整文档。
 ///
 /// 拼接规则简单到没什么可调的：通用在前，空行分隔，专用在后。
@@ -268,72 +740,87 @@ fn join_parts(common: &str, specific: &str) -> String {
 /// 幂等靠内容比对实现：拼出来的内容和磁盘上的一模一样就跳过，
 /// 连 mtime 都不动。这样 `sync` 连跑两次第二次是真正的零改动。
 pub fn compose_one(agent: &str, apply: bool) -> ComposeOutcome {
-    let specific = specific_path(agent);
+    compose_with(agent, apply, &Master::load())
+}
 
-    let fail = |msg: String| ComposeOutcome {
+/// [`compose_one`] 的内部实现：母版由调用方读好传进来，
+/// 这样 [`compose_all`] 一轮只读一次盘。
+fn compose_with(agent: &str, apply: bool, master: &Master) -> ComposeOutcome {
+    let specific = specific_path(agent);
+    let composed = composed_path(agent);
+
+    let fail = |path: &std::path::Path, msg: String| ComposeOutcome {
         agent: agent.to_string(),
         action: "error".to_string(),
-        path: Some(contract_tilde(&specific)),
+        path: Some(contract_tilde(path)),
         message: msg,
     };
 
-    if !specific.exists() {
-        // 没有专用片段：不该有合成产物。留着的旧产物要清掉，
+    // 通用部分：母版原文，或者按 § 段过滤、剥掉标签后的内容
+    let kind = master.common_for(agent);
+    let common = match &kind {
+        Common::Raw => master.raw().to_string(),
+        Common::Filtered(text) => text.clone(),
+        Common::Broken(msg) => {
+            return fail(
+                &doc_path(),
+                format!("母版 § 标签有错，整次合成中止、未写任何文件。{msg}"),
+            );
+        }
+    };
+    let specific_exists = specific.exists();
+
+    if !specific_exists && matches!(kind, Common::Raw) {
+        // 不需要合成：不该有合成产物。留着的旧产物要清掉，
         // 否则链接会继续指向一份不再更新的快照。
-        let composed = composed_path(agent);
         if composed.exists() {
             if apply {
                 if let Err(e) = std::fs::remove_file(&composed) {
-                    return fail(format!("清理旧合成文件失败：{e}"));
+                    return fail(&composed, format!("清理旧合成文件失败：{e}"));
                 }
                 return ComposeOutcome {
                     agent: agent.to_string(),
                     action: "removed".to_string(),
                     path: Some(contract_tilde(&composed)),
-                    message: "专用片段已删除，合成文件一并清理".to_string(),
+                    message: "已不需要合成文件，一并清理".to_string(),
                 };
             }
             return ComposeOutcome {
                 agent: agent.to_string(),
                 action: "skipped".to_string(),
                 path: Some(contract_tilde(&composed)),
-                message: "专用片段已删除，合成文件待清理".to_string(),
+                message: "已不需要合成文件，待清理".to_string(),
             };
         }
         return ComposeOutcome {
             agent: agent.to_string(),
             action: "none".to_string(),
             path: None,
-            message: "没有专用片段，直接使用通用母版".to_string(),
+            message: "不需要合成，直接使用通用母版".to_string(),
         };
     }
 
-    let common = match std::fs::read_to_string(doc_path()) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // 通用母版还没建，但专用片段已经写了。合成一份只有专用的文档，
-            // 让 agent 至少能读到专用内容；同时把情况说清楚。
-            String::new()
+    let specific_text = if specific_exists {
+        match std::fs::read_to_string(&specific) {
+            Ok(s) => s,
+            Err(e) => return fail(&specific, format!("读专用片段失败：{e}")),
         }
-        Err(e) => return fail(format!("读通用母版失败：{e}")),
-    };
-
-    let specific_text = match std::fs::read_to_string(&specific) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("读专用片段失败：{e}")),
+    } else {
+        String::new()
     };
 
     let merged = join_parts(&common, &specific_text);
-    let composed = composed_path(agent);
 
     // 内容一致就跳过。用读文件比对而不是记哈希：合成文件通常只有几十 KB，
-    // 读一遍比维护一份额外的指纹记录更不容易出错
+    // 读一遍比维护一份额外的指纹记录更不容易出错。
+    // 单独用一个动作名（而不是并入 skipped）：skipped 在预览里表示「待重建」，
+    // 母版带标签后几乎每个 agent 都要合成，两者混在一起预览会被「已是最新」刷屏
     if composed.exists() {
         if let Ok(existing) = std::fs::read_to_string(&composed) {
             if existing == merged {
                 return ComposeOutcome {
                     agent: agent.to_string(),
-                    action: "skipped".to_string(),
+                    action: "uptodate".to_string(),
                     path: Some(contract_tilde(&composed)),
                     message: "已是最新".to_string(),
                 };
@@ -372,7 +859,7 @@ pub fn compose_one(agent: &str, apply: bool) -> ComposeOutcome {
             message: format!("{}{note}", result.output),
         }
     } else {
-        fail(result.output)
+        fail(&composed, result.output)
     }
 }
 
@@ -381,32 +868,42 @@ pub fn compose_one(agent: &str, apply: bool) -> ComposeOutcome {
 /// 只有注册表里声明了 `instruction_file()` 的 agent 才参与 —— 和
 /// `resolved_mappings()` 的过滤条件一致，避免为不参与映射的 agent
 /// 白造一堆没人读的文件。
+///
+/// 分两步走：先给每个 agent 算一遍但不写，全都算得出来才真写。
+/// 任何一个算错（多半是母版标签写错）就整次不写 —— 写了一半的合成产物
+/// 会让一部分 agent 读到新内容、另一部分还读旧的。
+///
+/// 返回里不含「不需要合成」和「已是最新」的 agent：留下的每一行都是有事可做的，
+/// 或者是这次做了什么的。否则 11 行里 10 行是「没什么可做」。
 pub fn compose_all(apply: bool) -> Vec<ComposeOutcome> {
-    let mut out = Vec::new();
-    for agent in crate::agents::all() {
-        if agent.instruction_file().is_none() {
-            continue;
-        }
-        // 没有专用片段的 agent 不必逐条报告，否则 11 行里 10 行是"没什么可做"
-        let outcome = compose_one(agent.id(), apply);
-        if outcome.action == "none" {
-            continue;
-        }
-        out.push(outcome);
+    let master = Master::load();
+    let ids: Vec<&str> = crate::agents::all()
+        .iter()
+        .filter(|a| a.instruction_file().is_some())
+        .map(|a| a.id())
+        .collect();
+    let has_work = |list: Vec<ComposeOutcome>| {
+        list.into_iter()
+            .filter(|o| !matches!(o.action.as_str(), "none" | "uptodate"))
+            .collect()
+    };
+
+    let planned: Vec<ComposeOutcome> =
+        ids.iter().map(|id| compose_with(id, false, &master)).collect();
+    if planned.iter().any(|o| o.action == "error") || !apply {
+        return has_work(planned);
     }
-    out
+    has_work(
+        ids.iter()
+            .map(|id| compose_with(id, true, &master))
+            .collect(),
+    )
 }
 
 /// 列出所有可接管 agent 的片段与合成状态。纯只读，界面和 CLI 共用。
 pub fn list_agent_docs() -> Vec<AgentDoc> {
     let common = doc_path();
-    let common_exists = common.is_file();
-    let common_text = if common_exists {
-        std::fs::read_to_string(&common).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let common_len = common_text.len() as u64;
+    let master = Master::load();
 
     // 用户在 agentcenter.toml 里可以把某个 agent 的落点改到别处。
     // 文档页显示的必须是**实际落点**，不能是 agent 内置的默认路径 ——
@@ -427,18 +924,41 @@ pub fn list_agent_docs() -> Vec<AgentDoc> {
         let specific = specific_path(id);
         let specific_exists = specific.is_file();
 
-        let (composed_path_view, composed_stale, bytes) = if specific_exists {
-            let composed = composed_path(id);
-            let specific_text = std::fs::read_to_string(&specific).unwrap_or_default();
-            let merged = join_parts(&common_text, &specific_text);
-            // 待生成 = 合成文件不存在，或者内容与当前片段拼出来的不一致
-            let stale = match std::fs::read_to_string(&composed) {
-                Ok(existing) => existing != merged,
-                Err(_) => true,
-            };
-            (Some(contract_tilde(&composed)), stale, merged.len() as u64)
+        let kind = master.common_for(id);
+        // 这个 agent 读到的通用部分。标签写错时先按原文估，
+        // 错误本身另行通过 segment_error 报出
+        let common_text = match &kind {
+            Common::Filtered(text) => text.clone(),
+            _ => master.raw().to_string(),
+        };
+        let need_compose = specific_exists || matches!(kind, Common::Filtered(_));
+        let specific_text = if specific_exists {
+            std::fs::read_to_string(&specific).unwrap_or_default()
         } else {
-            (None, false, common_len)
+            String::new()
+        };
+        // 它最终读到的内容：要合成就是「通用 + 专用」拼好的那一份
+        let merged = if need_compose {
+            Some(join_parts(&common_text, &specific_text))
+        } else {
+            None
+        };
+
+        // 待更新 = 要合成，但合成文件不存在，或者内容和现在拼出来的不一致
+        let (composed_path_view, composed_stale, bytes) = match &merged {
+            Some(merged) => {
+                let composed = composed_path(id);
+                let stale = match std::fs::read_to_string(&composed) {
+                    Ok(existing) => existing != *merged,
+                    Err(_) => true,
+                };
+                (
+                    Some(contract_tilde(&composed)),
+                    stale,
+                    merged.len() as u64,
+                )
+            }
+            None => (None, false, common_text.len() as u64),
         };
 
         out.push(AgentDoc {
@@ -453,6 +973,10 @@ pub fn list_agent_docs() -> Vec<AgentDoc> {
             bytes,
             // 通用母版都没有、也没有专用片段时，这个 agent 什么都读不到
             installed: agent.config_dir().exists(),
+            segments_total: master.segments().len() as u32,
+            segments_included: master.included_count(id) as u32,
+            segments_excluded: master.excluded_for(id),
+            segment_error: master.error().map(str::to_owned),
         });
     }
     out
@@ -461,4 +985,228 @@ pub fn list_agent_docs() -> Vec<AgentDoc> {
 /// 有没有任何 agent 的合成产物落后于片段内容。界面用它决定要不要提示。
 pub fn has_stale(docs: &[AgentDoc]) -> bool {
     docs.iter().any(|d| d.composed_stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 单元测试用的假 agent 名单。不读真实配置，测试在哪台机器上跑都一样。
+    fn known() -> Vec<String> {
+        ["codex", "cursor", "zcode"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// 存量母版的写法：正文在前，§ 夹在段之间，没有任何标签。
+    const LEGACY: &str = "# 全局工作方法\n\n第一段\n§\n第二段\n§\n第三段\n";
+
+    #[test]
+    fn legacy_master_round_trips_byte_for_byte() {
+        // 没有标签的母版：给谁过滤都该得到原文，一个字节都不差。
+        // 这是「升级工具不改动任何已有映射」的根据
+        for agent in ["codex", "cursor", "zcode", "whoever"] {
+            assert_eq!(filter_for_agent(LEGACY, agent).unwrap(), LEGACY);
+        }
+        let master = Master::from_content(LEGACY.to_string(), &known());
+        assert_eq!(master.error(), None);
+        assert_eq!(master.segments().len(), 3);
+        assert_eq!(master.common_for("codex"), Common::Raw);
+    }
+
+    #[test]
+    fn legacy_master_keeps_crlf_and_missing_final_newline() {
+        // 行尾原样保留：CRLF 不被改成 LF，末尾没有换行符也不给补上
+        let crlf = "标题\r\n正文\r\n§\r\n第二段";
+        assert_eq!(filter_for_agent(crlf, "codex").unwrap(), crlf);
+    }
+
+    #[test]
+    fn tagged_master_parses_ids_and_lists() {
+        let text = "§ id=title\n标题\n§ id=only-codex agents=codex\n给 codex\n\
+                    § id=no-cursor exclude=cursor,zcode\n不给 cursor\n";
+        let segs = parse_segments(text).unwrap();
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].id.as_deref(), Some("title"));
+        assert_eq!(segs[1].agents, Some(vec!["codex".to_string()]));
+        assert_eq!(segs[2].exclude, Some(vec!["cursor".into(), "zcode".into()]));
+        assert_eq!(segs[1].body, "给 codex\n");
+        // 分隔行剥掉标签后只剩 § 和它原来的换行符
+        assert_eq!(segs[1].separator, "§\n");
+        // 行号从 1 开始数：第 3 行、第 5 行
+        assert_eq!((segs[1].line, segs[2].line), (3, 5));
+    }
+
+    #[test]
+    fn visibility_follows_whitelist_or_blacklist() {
+        let seg = Segment {
+            id: None,
+            agents: Some(vec!["codex".into()]),
+            exclude: None,
+            separator: "§\n".into(),
+            body: String::new(),
+            line: 1,
+        };
+        assert!(segment_visible(&seg, "codex"));
+        assert!(!segment_visible(&seg, "cursor"));
+
+        let seg = Segment {
+            agents: None,
+            exclude: Some(vec!["cursor".into()]),
+            ..seg
+        };
+        assert!(segment_visible(&seg, "codex"));
+        assert!(!segment_visible(&seg, "cursor"));
+    }
+
+    #[test]
+    fn filter_strips_tags_and_drops_hidden_segments() {
+        let text = "§ id=a\n大家可见\n§ id=b agents=codex\n只有 codex\n§ id=c exclude=cursor\ncursor 不见\n";
+        // codex 三段都看得到，分隔行上的标签被剥掉，开头不留光秃秃的 §
+        assert_eq!(
+            filter_for_agent(text, "codex").unwrap(),
+            "大家可见\n§\n只有 codex\n§\ncursor 不见\n"
+        );
+        // cursor 两段都看不到（b 是白名单、c 排除了它），只剩 a
+        assert_eq!(filter_for_agent(text, "cursor").unwrap(), "大家可见\n");
+        // zcode 看得到 a 和 c，b 不行；被排除的段前后直接接上，不留空行
+        assert_eq!(
+            filter_for_agent(text, "zcode").unwrap(),
+            "大家可见\n§\ncursor 不见\n"
+        );
+    }
+
+    #[test]
+    fn hidden_first_segment_leaves_no_leading_separator() {
+        // 第一段对这个 agent 不可见：产物从下一段的正文开始，开头同样不留 §
+        let text = "§ id=a agents=codex\n一\n§ id=b\n二\n";
+        assert_eq!(filter_for_agent(text, "cursor").unwrap(), "二\n");
+        assert_eq!(filter_for_agent(text, "codex").unwrap(), "一\n§\n二\n");
+    }
+
+    #[test]
+    fn all_visible_tagged_master_still_counts_as_filtered() {
+        // 只有 id 标签、对谁都可见：内容等于去掉标签的母版，
+        // 但仍然算「过滤后」，因为得有人把标签剥掉
+        let master = Master::from_content("§ id=a\n正文\n".to_string(), &known());
+        assert_eq!(master.common_for("cursor"), Common::Filtered("正文\n".to_string()));
+        assert_eq!(master.included_count("cursor"), 1);
+        assert!(master.excluded_for("cursor").is_empty());
+    }
+
+    #[test]
+    fn crlf_master_keeps_its_line_endings_when_filtered() {
+        let text = "§ id=a\r\n一\r\n§ id=b agents=codex\r\n二\r\n";
+        assert_eq!(filter_for_agent(text, "cursor").unwrap(), "一\r\n");
+        // 段与段之间的分隔行也跟着用 CRLF
+        assert_eq!(filter_for_agent(text, "codex").unwrap(), "一\r\n§\r\n二\r\n");
+    }
+
+    #[test]
+    fn mixed_format_first_segment_has_no_separator() {
+        // 存量母版只给后面的段加了标签：第一段前面还是没有分隔行
+        let text = "标题\n§ id=b agents=cursor\n只给 cursor\n";
+        let segs = parse_segments(text).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].separator, "");
+        assert_eq!(segs[0].body, "标题\n");
+        assert_eq!(filter_for_agent(text, "codex").unwrap(), "标题\n");
+        assert_eq!(
+            filter_for_agent(text, "cursor").unwrap(),
+            "标题\n§\n只给 cursor\n"
+        );
+    }
+
+    #[test]
+    fn section_sign_inside_a_line_is_not_a_separator() {
+        let text = "正文里也有 § 符号\n§ id=second\n第二段\n";
+        let segs = parse_segments(text).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].body, "正文里也有 § 符号\n");
+    }
+
+    #[test]
+    fn indented_separator_is_recognized() {
+        // 行首空白不算内容：缩进过的 § 行一样是分隔行
+        let segs = parse_segments("标题\n  § id=b\n第二段\n").unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].id.as_deref(), Some("b"));
+    }
+
+    /// 解析一段母版，返回它的错误说明；没报错就判测试失败。
+    fn err_of(text: &str) -> String {
+        match Master::from_content(text.to_string(), &known()).common_for("codex") {
+            Common::Broken(msg) => msg,
+            other => panic!("应当报错，却得到了 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tag_errors_carry_line_numbers() {
+        // 黑白名单同时写
+        assert!(err_of("§ id=a agents=codex exclude=cursor\n正文\n").contains("不能同时写"));
+
+        // 不认识的键：报里要带行号和键名
+        let msg = err_of("标题\n§ id=a agent=codex\n正文\n");
+        assert!(
+            msg.contains("第 2 行") && msg.contains("不认识的标签键 `agent`"),
+            "{msg}"
+        );
+
+        // 没有等号
+        assert!(err_of("标题\n§ agents\n正文\n").contains("第 2 行"));
+        // 空值
+        assert!(err_of("§ id=\n正文\n").contains("第 1 行"));
+        // 名单里有空项
+        assert!(err_of("§ id=a agents=codex,,cursor\n正文\n").contains("空项"));
+        // 同一个键写两次
+        assert!(err_of("§ id=a id=b\n正文\n").contains("写了两次"));
+    }
+
+    #[test]
+    fn duplicate_id_is_an_error() {
+        let msg = err_of("§ id=a\n一\n§ id=a\n二\n");
+        assert!(msg.contains("第 3 行") && msg.contains("第 1 行"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_agent_name_is_an_error_with_suggestions() {
+        let msg = err_of("§ id=a agents=code\n正文\n");
+        assert!(msg.contains("不认识的 agent `code`"), "{msg}");
+        // 把可用的名字列出来，省得再去查文档
+        assert!(msg.contains("codex / cursor / zcode"), "{msg}");
+
+        // 配置里自己接的 agent 也算认识
+        let mut more = known();
+        more.push("mytool".to_string());
+        let master = Master::from_content("§ id=a exclude=mytool\n正文\n".to_string(), &more);
+        assert_eq!(master.error(), None);
+        assert_eq!(master.excluded_for("mytool"), vec!["id=a".to_string()]);
+    }
+
+    #[test]
+    fn excluded_names_fall_back_to_line_number() {
+        let master = Master::from_content("一\n§ agents=codex\n二\n".to_string(), &known());
+        assert_eq!(master.segments().len(), 2);
+        assert_eq!(
+            master.excluded_for("cursor"),
+            vec!["第 2 行起的段".to_string()]
+        );
+        assert_eq!(master.included_count("cursor"), 1);
+    }
+
+    #[test]
+    fn empty_master_has_no_segments() {
+        let master = Master::from_content(String::new(), &known());
+        assert_eq!(master.error(), None);
+        assert_eq!(master.segments().len(), 0);
+        assert_eq!(master.common_for("codex"), Common::Raw);
+    }
+
+    #[test]
+    fn full_validation_accepts_legacy_and_rejects_bad_tags() {
+        assert_eq!(parse_and_validate(LEGACY, &known()).unwrap().len(), 3);
+        assert!(parse_and_validate("§ id=a agents=nobody\n正文\n", &known()).is_err());
+    }
 }

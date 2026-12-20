@@ -176,8 +176,15 @@ pub fn inspect(m: &ResolvedMapping) -> Mapping {
     };
 
     if !source_exists {
-        mapping.note = Some("母版文件不存在".to_string());
-        mapping.health = HealthState::Broken;
+        if m.source == crate::doc::composed_path(&m.agent) {
+            // 源文件是合成产物、但还没生成：多半是刚改完母版还没同步，
+            // 同步时会自动创建。说成「母版文件不存在 / 链接断开」会把人吓一跳，
+            // 所以按「待同步」报
+            mapping.note = Some("合成文件还没生成，同步时会自动创建".to_string());
+        } else {
+            mapping.note = Some("母版文件不存在".to_string());
+            mapping.health = HealthState::Broken;
+        }
         return mapping;
     }
 

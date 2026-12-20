@@ -14,8 +14,8 @@ export type HealthState = 'ok' | 'drifted' | 'broken' | 'missing';
 /**
  * 一个 agent 的指令文档现状：通用片段 + 专用片段 + 合成产物。
  *
- * 有专用片段的 agent 读的是「通用 + 专用」拼出来的合成文件；
- * 没有的仍直接读通用母版。界面用它渲染片段选项卡和「待生成」提示。
+ * 有专用片段、或者母版里有它看不到的 § 段的 agent，读的是合成文件；
+ * 其余的直接读通用母版。界面用它渲染片段选项卡和「待生成」提示。
  */
 export interface AgentDoc {
   /** agent 标识，如 cursor */
@@ -28,9 +28,9 @@ export interface AgentDoc {
   target: string;
   /** 专用片段路径，无论存不存在都给出来，方便界面做「新建」 */
   specificPath: string;
-  /** 专用片段是否存在。false 表示这个 agent 直接读通用母版 */
+  /** 专用片段是否存在。false 表示它只读通用部分（母版原文或按段过滤后的内容） */
   specificExists: boolean;
-  /** 合成产物路径。没有专用片段时为 null */
+  /** 合成产物路径。不需要合成时为 null */
   composedPath: string | null;
   /** 合成产物与当前片段内容不一致，需要重建 */
   composedStale: boolean;
@@ -38,6 +38,14 @@ export interface AgentDoc {
   bytes: number;
   /** 该 agent 的配置目录是否存在。false 表示工具未安装 */
   installed: boolean;
+  /** 母版里的 § 段总数。母版不存在或标签写错时为 0 */
+  segmentsTotal: number;
+  /** 这个 agent 看得到的段数 */
+  segmentsIncluded: number;
+  /** 这个 agent 看不到的段（写了 id 用 id，没写用起始行号），按文件顺序 */
+  segmentsExcluded: string[];
+  /** 母版 § 标签写错时的说明，带行号。没错时为 null */
+  segmentError: string | null;
 }
 
 /** 一个 agent 的指令文件映射及其当前状态。 */

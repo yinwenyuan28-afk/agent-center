@@ -47,7 +47,8 @@ fn sync_mappings_inner(dry_run: bool) -> Result<RunResult, String> {
     //
     // dry_run 时不写盘，但仍要报告哪些合成文件会重建 ——
     // 否则用户看到「预览无变化」，真跑却改了文件。
-    for outcome in crate::doc::compose_all(!dry_run) {
+    let outcomes = crate::doc::compose_all(!dry_run);
+    for outcome in &outcomes {
         match outcome.action.as_str() {
             "skipped" if dry_run => {
                 log.push(format!("[预览] 文档合成 {}：{}", outcome.agent, outcome.message))
@@ -56,9 +57,22 @@ fn sync_mappings_inner(dry_run: bool) -> Result<RunResult, String> {
                 "[文档] {}：{}",
                 outcome.agent, outcome.message
             )),
-            "error" => log.push(format!("[失败] 文档合成 {}：{}", outcome.agent, outcome.message)),
             _ => {}
         }
+    }
+
+    // 文档合成出错（多半是母版 § 标签写错）就整次停在这里，一个链接都不动：
+    // 这时算不出每个 agent 该读哪份文件，接着建链接只会在错的基础上再错一层。
+    // 同一句错误每个 agent 都报了一遍，合并成一条
+    let errors = crate::doc::error_messages(&outcomes);
+    if !errors.is_empty() {
+        return Ok(RunResult::failure(
+            1,
+            format!(
+                "文档合成出错，本次同步已中止，没有改动任何链接：\n{}",
+                errors.join("\n")
+            ),
+        ));
     }
 
     for m in &resolved {
@@ -111,6 +125,17 @@ pub async fn repair_mapping(agent: String) -> Result<RunResult, String> {
 }
 
 fn repair_mapping_inner(agent: String) -> Result<RunResult, String> {
+    // 先把这个 agent 的合成文件补到最新，再建链接。单独修一个 agent 不经过
+    // sync 的「先合成」，它的合成文件可能还没生成或者已经落后，
+    // 这时直接建链接会报「母版文件不存在」
+    let outcome = crate::doc::compose_one(&agent, true);
+    if outcome.action == "error" {
+        return Ok(RunResult::failure(1, format!(
+            "修复失败，文档合成出错：{}",
+            outcome.message
+        )));
+    }
+
     let cfg = Config::load().map_err(|e| e.to_string())?;
     let resolved = cfg.resolved_mappings();
 
@@ -183,6 +208,16 @@ fn remap_inner(agent: String) -> Result<RunResult, String> {
 
     // 重新读一遍，让 resolved 里的 disabled 已经是 false
     let cfg = Config::load().map_err(|e| e.to_string())?;
+
+    // 先把这个 agent 的合成文件补到最新，再建链接，理由同 repair_mapping_inner
+    let outcome = crate::doc::compose_one(&agent, true);
+    if outcome.action == "error" {
+        return Ok(RunResult::failure(1, format!(
+            "恢复失败，文档合成出错：{}",
+            outcome.message
+        )));
+    }
+
     let resolved = cfg.resolved_mappings();
     let Some(m) = resolved.iter().find(|m| m.agent == agent) else {
         return Ok(RunResult::failure(1, format!("找不到 agent：{agent}")));
@@ -242,9 +277,20 @@ pub fn save_agent_doc(agent: String, content: String) -> Result<RunResult, Strin
 ///
 /// 独立成命令是为了让用户能单独刷新文档而不碰链接 —— 比如只想看看
 /// 合成后有多大。`sync` 内部也会先跑一遍这个。
+///
+/// 先给每个 agent 算一遍、全部算得出来才写盘；母版 § 标签写错时
+/// 一个文件都不写，返回失败并带上出错的行号。
 #[tauri::command]
 pub fn compose_agent_docs(dry_run: bool) -> Result<RunResult, String> {
     let outcomes = crate::doc::compose_all(!dry_run);
+    // 同一句错误每个 agent 都报了一遍，合并成一条
+    let errors = crate::doc::error_messages(&outcomes);
+    if !errors.is_empty() {
+        return Ok(RunResult::failure(
+            1,
+            format!("文档合成出错，没有写入任何合成文件：\n{}", errors.join("\n")),
+        ));
+    }
     if outcomes.is_empty() {
         return Ok(RunResult::success("没有需要合成的文档".to_string()));
     }

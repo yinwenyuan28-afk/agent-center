@@ -1316,11 +1316,16 @@ pub fn build_report() -> PromptUsageReport {
     let scans = crate::mcp::scan::scan_all();
     let cache = load_probe_cache();
 
-    // 通用母版文本只读一次，各 agent 拆分时复用
+    // 通用母版文本只读一次，各 agent 拆分时复用。
+    // 报告顶上那两个数说的是母版本身的体量，按原文算
     let common_path = crate::doc::doc_path();
     let common_text = std::fs::read_to_string(&common_path).unwrap_or_default();
     let common_tokens = estimate_tokens(&common_text);
     let common_bytes = common_text.len() as u64;
+
+    // 母版带 § 标签时，每个 agent 实际读到的通用部分是按段过滤后的内容，
+    // 和原文不一样长，各 agent 的占用要按它真正读到的算
+    let doc_master = crate::doc::Master::load();
 
     let mut agents_out: Vec<PromptAgentUsage> = Vec::new();
 
@@ -1329,15 +1334,16 @@ pub fn build_report() -> PromptUsageReport {
         let installed = agent.installed();
         let doc_entry = docs.iter().find(|d| d.agent == agent_id);
 
+        // 这个 agent 读到的通用部分：过滤后的内容；没有标签或标签写错时退回原文
+        let agent_common = match doc_master.common_for(agent_id) {
+            crate::doc::Common::Filtered(text) => text,
+            _ => common_text.clone(),
+        };
+
         // ---- 指令文档 ----
         let (doc_tokens, doc_bytes, doc_path_str, has_specific, specific_tokens) =
             if let Some(d) = doc_entry {
-                let common_tok = if d.specific_exists {
-                    estimate_tokens(&common_text)
-                } else {
-                    // 没有专用片段：最终读的就是通用母版本身
-                    estimate_tokens(&common_text)
-                };
+                let common_tok = estimate_tokens(&agent_common);
                 let specific_tok = if d.specific_exists {
                     let sp = crate::doc::specific_path(agent_id);
                     let st = std::fs::read_to_string(&sp).unwrap_or_default();
@@ -1352,7 +1358,7 @@ pub fn build_report() -> PromptUsageReport {
                     let st = std::fs::read_to_string(&sp).unwrap_or_default();
                     let merged = format!(
                         "{}\n\n{}\n",
-                        common_text.trim_end(),
+                        agent_common.trim_end(),
                         st.trim_start()
                     );
                     estimate_tokens(&merged)
@@ -1409,8 +1415,9 @@ pub fn build_report() -> PromptUsageReport {
             doc_bytes,
             doc_path: doc_path_str,
             has_specific,
+            // 这个 agent 的通用部分：母版带标签时是它看得到的那几段
             common_tokens: if doc_entry.is_some() {
-                estimate_tokens(&common_text)
+                estimate_tokens(&agent_common)
             } else {
                 0
             },

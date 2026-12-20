@@ -263,11 +263,15 @@ impl Config {
     /// 用户配置里写了的 agent 用用户的路径，没写的用 agent 实现的默认路径。
     /// 没有单一指令文件的 agent（如 workbuddy）不会出现在结果里。
     ///
-    /// **source 是按 agent 算的，不是全局一个值**：有专用片段的 agent 指向
-    /// 它自己的合成产物（`~/.agents/composed/<agent>.md`），没有的仍指向
-    /// 通用母版 `~/.agents/AGENTS.md`。这样升级工具不会改动任何一个既有映射。
+    /// **source 是按 agent 算的，不是全局一个值**：需要合成的 agent（有专用
+    /// 片段，或者母版里有它看不到的 § 段 / 带标签的分隔行）指向它自己的合成
+    /// 产物（`~/.agents/composed/<agent>.md`），其余的仍指向通用母版
+    /// `~/.agents/AGENTS.md`。这样升级工具不会改动任何一个既有映射。
     pub fn resolved_mappings(&self) -> Vec<ResolvedMapping> {
         let mut out = Vec::new();
+
+        // 母版只读一次、解析一次，下面每个 agent 复用
+        let master = crate::doc::Master::load();
 
         for agent in crate::agents::all() {
             let Some(default_target) = agent.instruction_file() else {
@@ -285,7 +289,7 @@ impl Config {
             out.push(ResolvedMapping {
                 agent: agent.id().to_string(),
                 label: agent.label().to_string(),
-                source: crate::doc::effective_source(agent.id()),
+                source: crate::doc::source_for(&master, agent.id()),
                 target,
                 mode,
                 disabled,
@@ -302,7 +306,7 @@ impl Config {
                     label: m.agent.clone(),
                     // 自定义 agent 也支持专用片段：路径按 agent id 算，
                     // 不依赖注册表，所以接任何新工具都能用同一套机制
-                    source: crate::doc::effective_source(&m.agent),
+                    source: crate::doc::source_for(&master, &m.agent),
                     target: expand_tilde(&m.to),
                     mode: m.mode,
                     disabled: m.disabled,

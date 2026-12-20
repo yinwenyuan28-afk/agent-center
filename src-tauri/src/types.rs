@@ -273,16 +273,24 @@ pub struct AgentDoc {
     pub target: String,
     /// 专用片段路径，无论存不存在都给出来，方便界面做"新建"
     pub specific_path: String,
-    /// 专用片段是否存在。false 表示这个 agent 直接读通用母版
+    /// 专用片段是否存在。false 表示它只读通用部分（母版原文或按段过滤后的内容）
     pub specific_exists: bool,
-    /// 合成产物路径。没有专用片段时为 None
+    /// 合成产物路径。不需要合成时为 None
     pub composed_path: Option<String>,
     /// 合成产物与当前片段内容不一致，需要重建
     pub composed_stale: bool,
-    /// 这个 agent 最终会读到的字节数（有专用片段时是合成后的大小）
+    /// 这个 agent 最终会读到的字节数（要合成时是合成后的大小）
     pub bytes: u64,
     /// 该 agent 的配置目录是否存在。false 表示工具未安装
     pub installed: bool,
+    /// 母版里的 § 段总数。母版不存在或标签写错时为 0
+    pub segments_total: u32,
+    /// 这个 agent 看得到的段数
+    pub segments_included: u32,
+    /// 这个 agent 看不到的段（写了 `id` 用 id，没写用起始行号），按文件顺序
+    pub segments_excluded: Vec<String>,
+    /// 母版 § 标签写错时的说明，带行号。没错时为 None
+    pub segment_error: Option<String>,
 }
 
 /// 一条处置执行结果。界面把它逐条显示在 dialog 下方。

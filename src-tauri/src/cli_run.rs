@@ -119,10 +119,19 @@ pub fn run(cmd: Command) -> i32 {
                 rows.push(m);
             }
 
+            // 母版 § 标签写错时，每个 agent 该读哪份文件其实算不出来，
+            // 下面显示的链接状态只能参考。先把错报出来，免得用户去修链接
+            let doc_error = crate::doc::Master::load().error().map(str::to_owned);
+            let unhealthy = problems > 0 || doc_error.is_some();
+
             if print_json(&rows) {
+                // 行的形状不能变（调用方按数组读），标签错误走 stderr
+                if let Some(e) = &doc_error {
+                    eprintln!("母版 § 标签有错，sync 会整次中止：{e}");
+                }
                 // JSON 模式下把「需要处理」的项数也带出去，退出码保持同样语义，
                 // 调用方既能读结构化结果又能靠退出码做粗判断
-                return if problems > 0 { 2 } else { 0 };
+                return if unhealthy { 2 } else { 0 };
             }
 
             for m in &rows {
@@ -137,11 +146,20 @@ pub fn run(cmd: Command) -> i32 {
                 );
                 if m.disabled {
                     println!("             └ 已取消映射，同步会跳过");
+                } else if !matches!(m.health, crate::types::HealthState::Ok) {
+                    // 不健康的原因跟着这一行走，比如「合成文件还没生成，同步时会自动创建」；
+                    // 只报一个 missing 不说原因，用户得去翻界面才知道该点同步
+                    if let Some(note) = &m.note {
+                        println!("             └ {note}");
+                    }
                 }
+            }
+            if let Some(e) = &doc_error {
+                println!("\n母版 § 标签有错，sync 会整次中止，先改母版：{e}");
             }
             println!("\n{problems} 项需要处理");
             // 有需要处理的项时返回 2，方便脚本判断
-            if problems > 0 {
+            if unhealthy {
                 2
             } else {
                 0
@@ -159,12 +177,9 @@ pub fn run(cmd: Command) -> i32 {
             // 先刷新合成文件再建链接，和 GUI 的 `sync_mappings_inner` 保持一致。
             // 顺序不能反：`sync_one` 会检查源文件存在，而合成文件是派生物。
             let mut failed = 0;
-            for o in crate::doc::compose_all(!dry_run) {
+            let outcomes = crate::doc::compose_all(!dry_run);
+            for o in &outcomes {
                 match o.action.as_str() {
-                    "error" => {
-                        println!("[fail] 文档合成 {}: {}", o.agent, o.message);
-                        failed += 1;
-                    }
                     "created" | "updated" | "removed" => {
                         println!("[doc]  {}: {}", o.agent, o.message)
                     }
@@ -173,6 +188,17 @@ pub fn run(cmd: Command) -> i32 {
                     }
                     _ => {}
                 }
+            }
+
+            // 文档合成出错（多半是母版 § 标签写错）就整次停在这里：
+            // 这时算不出每个 agent 该读哪份文件，接着建链接只会在错的基础上再错一层
+            let errors = crate::doc::error_messages(&outcomes);
+            if !errors.is_empty() {
+                for e in &errors {
+                    println!("[fail] {e}");
+                }
+                println!("[fail] 文档合成出错，本次同步已中止，没有改动任何链接。");
+                return 1;
             }
 
             for spec in cfg.resolved_mappings() {
@@ -418,6 +444,23 @@ fn run_doc(cmd: DocCmd) -> i32 {
                     "{:<12} {:<10} {:<10} {:>8}  {}",
                     d.agent, specific, composed, d.bytes, d.target
                 );
+                // 母版有 § 段时，再报一行它看得到哪些段。母版没建时没有可说的
+                if d.segments_total > 0 {
+                    let excluded = if d.segments_excluded.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，看不到 {}", d.segments_excluded.join("、"))
+                    };
+                    println!(
+                        "             └ 母版 {} 段，它看到 {} 段{}",
+                        d.segments_total, d.segments_included, excluded
+                    );
+                }
+            }
+            // 标签错误每个 agent 都带同一条，只报一次
+            if let Some(e) = docs.iter().find_map(|d| d.segment_error.as_deref()) {
+                println!("\n母版 § 标签有错，合成和 sync 都会整次中止，先改母版：{e}");
+                return 1;
             }
             let stale = docs.iter().filter(|d| d.composed_stale).count();
             if stale > 0 {
@@ -487,13 +530,17 @@ fn run_doc(cmd: DocCmd) -> i32 {
             let r = doc::specific_write(&agent, &content);
             println!("{}", r.output);
             if r.ok {
-                // 写完顺手合成，让 agent 立刻能读到新内容
+                // 写完顺手合成，让 agent 立刻能读到新内容。只看这个 agent 的结果。
+                // 合成出错时片段已经存上了，但它读到的还是旧内容，
+                // 用非零退出码让调用方知道还有一步没成
+                let mut compose_failed = false;
                 for o in doc::compose_all(true) {
                     if o.agent == agent {
                         println!("[合成] {}", o.message);
+                        compose_failed = o.action == "error";
                     }
                 }
-                0
+                return if compose_failed { 1 } else { 0 };
             } else {
                 r.exit_code
             }
@@ -501,8 +548,10 @@ fn run_doc(cmd: DocCmd) -> i32 {
 
         DocCmd::Compose { dry_run } => {
             let outcomes = doc::compose_all(!dry_run);
+            // 有错 = 一个合成文件都没写（先全部算过才动笔），按失败退出
+            let has_error = outcomes.iter().any(|o| o.action == "error");
             if print_json(&outcomes) {
-                return 0;
+                return if has_error { 1 } else { 0 };
             }
             if outcomes.is_empty() {
                 println!("没有需要合成的文档。");
@@ -511,7 +560,11 @@ fn run_doc(cmd: DocCmd) -> i32 {
             for o in &outcomes {
                 println!("[{:<8}] {}：{}", o.action, o.agent, o.message);
             }
-            0
+            if has_error {
+                1
+            } else {
+                0
+            }
         }
     }
 }
@@ -621,6 +674,16 @@ fn run_remap(agent: &str) -> i32 {
             return 1;
         }
     };
+
+    // 先把这个 agent 的合成文件补到最新，再建链接。单独恢复一个 agent 不经过
+    // sync 的「先合成」，它的合成文件可能还没生成或者已经落后，
+    // 这时直接建链接会报「母版文件不存在」
+    let outcome = crate::doc::compose_one(agent, true);
+    if outcome.action == "error" {
+        eprintln!("恢复失败: {}", outcome.message);
+        return 1;
+    }
+
     let resolved = cfg.resolved_mappings();
     let Some(m) = resolved.iter().find(|m| m.agent == agent) else {
         eprintln!("找不到 agent: {agent}");
