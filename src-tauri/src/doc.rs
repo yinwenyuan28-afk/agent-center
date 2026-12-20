@@ -60,7 +60,7 @@
 //! 真正的用户内容（片段）走备份保护。
 
 use crate::config::{contract_tilde, Config};
-use crate::types::{AgentDoc, RunResult};
+use crate::types::{AgentDoc, DocSegment, RunResult, SegmentEdit};
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -703,6 +703,186 @@ fn check_master(content: &str) -> Option<String> {
     parse_and_validate(content, &known_agents()).err()
 }
 
+// ---- 界面逐段编辑：列段与改段 ----
+
+/// 列出母版的全部 § 段，供界面逐段展示。
+///
+/// 母版标签写错时返回带行号的说明（Err）—— 这时段切不出来，界面只能
+/// 显示错误、引导用整份编辑修正。母版还没建时返回空列表。
+pub fn list_segments() -> Result<Vec<DocSegment>, String> {
+    let master = Master::load();
+    if let Some(e) = master.error() {
+        return Err(e.to_string());
+    }
+    Ok(master
+        .segments()
+        .iter()
+        .enumerate()
+        .map(|(i, s)| DocSegment {
+            index: i as u32,
+            id: s.id.clone(),
+            agents: s.agents.clone(),
+            exclude: s.exclude.clone(),
+            body: s.body.clone(),
+            line: s.line as u32,
+            has_separator: !s.separator.is_empty(),
+        })
+        .collect())
+}
+
+/// 把各段拼回母版原文（与 [`render_visible`] 的区别：段不按 agent 过滤，
+/// 分隔行按每段当前的标签重新写出来，换行符沿用原来那一行的）。
+fn render_master(segments: &[Segment]) -> String {
+    let mut out = String::new();
+    for seg in segments {
+        // 开头没有分隔行、又没有任何标签的段（存量母版第一段）：原样输出正文，
+        // 不凭空多一行 §；一旦它带上标签，就得有分隔行可挂
+        if seg.separator.is_empty() && !seg.tagged() {
+            out.push_str(&seg.body);
+            continue;
+        }
+        let eol = if seg.separator.is_empty() {
+            "\n"
+        } else {
+            let e = &seg.separator['§'.len_utf8()..];
+            if e.is_empty() {
+                "\n"
+            } else {
+                e
+            }
+        };
+        out.push('§');
+        if let Some(id) = &seg.id {
+            out.push_str(&format!(" id={id}"));
+        }
+        if let Some(list) = &seg.agents {
+            out.push_str(&format!(" agents={}", list.join(",")));
+        }
+        if let Some(list) = &seg.exclude {
+            out.push_str(&format!(" exclude={}", list.join(",")));
+        }
+        out.push_str(eol);
+        out.push_str(&seg.body);
+    }
+    out
+}
+
+/// 清理一份 agent 名单：去掉首尾空白和空项、去掉重复，保持原有顺序。
+fn clean_name_list(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let name = name.trim();
+        if !name.is_empty() && !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// 把编辑框里的正文规范成段正文的样子：末尾只留一个换行符
+/// （正文中间的空行原样保留）。全空则为一段空正文。
+fn normalize_segment_body(body: &str) -> String {
+    let trimmed = body.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
+/// 把一组段修改应用到母版文本上，返回改好的母版全文。纯函数，不读盘。
+///
+/// 参数 `content` 是母版全文，`edits` 是逐段修改（可多条），`known` 是
+/// 认得的 agent 名单。每条修改可只改正文（`scope_kind = "keep"`）、
+/// 只改范围（`body = None`）、或两者都改。改完先在内存里重新解析一遍，
+/// 标签有问题（多半是名单里混了不认识的 agent 名）返回带行号的说明，
+/// 调用方据此不写盘。
+pub fn apply_segment_edits(
+    content: &str,
+    edits: &[SegmentEdit],
+    known: &[String],
+) -> Result<String, String> {
+    if edits.is_empty() {
+        return Err("没有要改的段".to_string());
+    }
+    let mut segments = parse_and_validate(content, known)?;
+    let total = segments.len();
+
+    for edit in edits {
+        let idx = edit.index as usize;
+        let Some(seg) = segments.get_mut(idx) else {
+            return Err(format!("第 {} 段不存在（母版只有 {total} 段）", idx + 1));
+        };
+
+        match edit.scope_kind.as_str() {
+            "keep" => {}
+            "all" => {
+                seg.agents = None;
+                seg.exclude = None;
+            }
+            "allow" | "exclude" => {
+                let list = clean_name_list(&edit.scope_agents);
+                if list.is_empty() {
+                    // 空名单没有意义：白名单为空谁都看不到、黑名单为空等于全体可见，
+                    // 两种都是手滑，不如直接说清
+                    let which = if edit.scope_kind == "allow" {
+                        "白名单"
+                    } else {
+                        "黑名单"
+                    };
+                    return Err(format!(
+                        "第 {} 段：{which}名为空，要么勾几个 agent，要么改成全体可见",
+                        idx + 1
+                    ));
+                }
+                if edit.scope_kind == "allow" {
+                    seg.agents = Some(list);
+                    seg.exclude = None;
+                } else {
+                    seg.exclude = Some(list);
+                    seg.agents = None;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "未知的范围类型 `{other}`（可用：all / allow / exclude / keep）"
+                ));
+            }
+        }
+
+        if let Some(body) = &edit.body {
+            seg.body = normalize_segment_body(body);
+        }
+    }
+
+    let rendered = render_master(&segments);
+    // 写盘前再 parse 一遍：新拼出的分隔行语法、名单里的 agent 名
+    // 都在这里验，验不过就由调用方整次中止
+    parse_and_validate(&rendered, known)?;
+    Ok(rendered)
+}
+
+/// 按界面给的修改更新母版（逐段编辑正文/范围、或多选批量改范围）。
+///
+/// 先在内存里算出新母版并验一遍标签，验过才走 [`write`] 写盘；
+/// 任何一步出错都不写文件，错误说明带行号。
+pub fn update_segments(edits: &[SegmentEdit]) -> RunResult {
+    let master = Master::load();
+    if let Some(e) = master.error() {
+        return RunResult::failure(1, format!("未保存，母版 § 标签有错。{e}"));
+    }
+    let rendered = match apply_segment_edits(master.raw(), edits, &known_agents()) {
+        Ok(r) => r,
+        Err(e) => return RunResult::failure(1, format!("未保存。{e}")),
+    };
+    let r = write(&rendered);
+    if r.ok {
+        RunResult::success(format!("已更新 {} 段设置。{}", edits.len(), r.output))
+    } else {
+        r
+    }
+}
+
 /// 从一轮合成结果里挑出错误说明，重复的只留一条。
 ///
 /// 母版标签写错时每个 agent 都会报同一句，逐条打印只是刷屏。
@@ -1208,5 +1388,87 @@ mod tests {
     fn full_validation_accepts_legacy_and_rejects_bad_tags() {
         assert_eq!(parse_and_validate(LEGACY, &known()).unwrap().len(), 3);
         assert!(parse_and_validate("§ id=a agents=nobody\n正文\n", &known()).is_err());
+    }
+
+    /// 造一条段修改：正文 None = 不改正文，scope_kind 见 [`SegmentEdit`]。
+    fn edit(index: u32, body: Option<&str>, kind: &str, agents: &[&str]) -> SegmentEdit {
+        SegmentEdit {
+            index,
+            body: body.map(str::to_string),
+            scope_kind: kind.to_string(),
+            scope_agents: agents.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn edit_body_only_keeps_scope() {
+        let text = "§ id=a agents=codex\n旧正文\n§ id=b\n二段\n";
+        let out =
+            apply_segment_edits(text, &[edit(0, Some("新正文"), "keep", &[])], &known()).unwrap();
+        assert_eq!(out, "§ id=a agents=codex\n新正文\n§ id=b\n二段\n");
+    }
+
+    #[test]
+    fn edit_scopes_in_one_batch() {
+        // 一次多条：第一段改黑名单、第二段改白名单、第三段改全体可见
+        let text = "§ id=a\n一\n§ id=b exclude=cursor\n二\n§ id=c agents=codex\n三\n";
+        let out = apply_segment_edits(
+            text,
+            &[
+                edit(0, None, "exclude", &["cursor"]),
+                edit(1, None, "allow", &["codex", "zcode"]),
+                edit(2, None, "all", &[]),
+            ],
+            &known(),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "§ id=a exclude=cursor\n一\n§ id=b agents=codex,zcode\n二\n§ id=c\n三\n"
+        );
+    }
+
+    #[test]
+    fn edit_rejects_unknown_agent_and_empty_list() {
+        let text = "§ id=a\n一\n";
+        let err = apply_segment_edits(text, &[edit(0, None, "allow", &["nobody"])], &known())
+            .unwrap_err();
+        assert!(err.contains("不认识的 agent `nobody`"), "{err}");
+
+        let err = apply_segment_edits(text, &[edit(0, None, "allow", &[])], &known()).unwrap_err();
+        assert!(err.contains("名为空"), "{err}");
+
+        let err = apply_segment_edits(text, &[edit(5, None, "all", &[])], &known()).unwrap_err();
+        assert!(err.contains("只有 1 段"), "{err}");
+    }
+
+    #[test]
+    fn legacy_first_segment_gains_separator_when_tagged() {
+        // 存量母版第一段前面没有 § 行；给它加范围时要补出一行 § 来挂标签
+        let text = "标题\n§ id=b\n二段\n";
+        let out = apply_segment_edits(text, &[edit(0, None, "exclude", &["cursor"])], &known())
+            .unwrap();
+        assert_eq!(out, "§ exclude=cursor\n标题\n§ id=b\n二段\n");
+
+        // 不加标签时原样回去：开头仍然没有 § 行
+        let out = apply_segment_edits(text, &[edit(1, Some("改过的二段"), "keep", &[])], &known())
+            .unwrap();
+        assert_eq!(out, "标题\n§ id=b\n改过的二段\n");
+    }
+
+    #[test]
+    fn noop_edit_round_trips_and_body_is_normalized() {
+        let text = "§ id=a\n一\n§ id=b agents=codex\n二\n";
+        let out = apply_segment_edits(text, &[edit(1, None, "keep", &[])], &known()).unwrap();
+        assert_eq!(out, text);
+
+        // 编辑框交回来的正文末尾可能多带几个换行，规范成一个
+        let out = apply_segment_edits(
+            text,
+            &[edit(0, Some("一\n\n\n"), "keep", &[])],
+            &known(),
+        )
+        .unwrap();
+        assert_eq!(out, text);
     }
 }

@@ -12,6 +12,7 @@
 import type {
   AgentDoc,
   CollectPlan,
+  DocSegment,
   GitStatus,
   ManagedSkill,
   McpImportPreview,
@@ -23,6 +24,7 @@ import type {
   PromptSkillUsage,
   PromptUsageReport,
   RunResult,
+  SegmentEdit,
   Skill,
   SkillMappingView,
   UsageAgentStatus,
@@ -451,6 +453,67 @@ const agentDocs: AgentDoc[] = [
   },
 ];
 
+/**
+ * 母版的 § 分段假数据：五段，含全体可见、黑名单、白名单三种范围，
+ * 让逐段编辑和按 agent 筛选在预览里也能完整走一遍。
+ */
+const mockSegments: DocSegment[] = [
+  {
+    index: 0,
+    id: 'fs-clean',
+    agents: null,
+    exclude: null,
+    body: '# 全局工作方法\n\n文件系统保持干净：临时产物归档到指定目录，删除走回收站。（假数据示例）\n',
+    line: 1,
+    hasSeparator: true,
+  },
+  {
+    index: 1,
+    id: 'git-commit',
+    agents: null,
+    exclude: null,
+    body: 'git 提交默认精确范围，不要把无关文件混进一次提交。（假数据示例）\n',
+    line: 5,
+    hasSeparator: true,
+  },
+  {
+    index: 2,
+    id: 'no-jargon',
+    agents: null,
+    exclude: ['cursor'],
+    body: '回复和文档里不要用黑话词，直接写具体动作和文件名。（假数据示例）\n',
+    line: 7,
+    hasSeparator: true,
+  },
+  {
+    index: 3,
+    id: 'codex-pwsh',
+    agents: ['codex'],
+    exclude: null,
+    body: '调用 PowerShell 时用 pwsh，不要写完整路径。（假数据示例）\n',
+    line: 9,
+    hasSeparator: true,
+  },
+  {
+    index: 4,
+    id: 'codex-deepseek-mcp',
+    agents: ['codex'],
+    exclude: null,
+    body: 'Use DeepSeek MCP instead of system subagents. You plan, decide, verify.（假数据示例）\n',
+    line: 11,
+    hasSeparator: true,
+  },
+];
+
+/** 把一段渲染成它的 § 分隔行（整份编辑时拼母版全文用）。 */
+function mockSegmentLine(s: DocSegment): string {
+  let line = '§';
+  if (s.id) line += ` id=${s.id}`;
+  if (s.agents) line += ` agents=${s.agents.join(',')}`;
+  if (s.exclude) line += ` exclude=${s.exclude.join(',')}`;
+  return line;
+}
+
 /** cursor 的专用片段内容，对应「省开销」那个真实场景。 */
 const cursorSpecific = `## 子代理模型选择
 
@@ -710,13 +773,13 @@ export async function handle(command: string, args?: Record<string, unknown>): P
     case 'read_doc':
       // 浏览器预览时的占位内容。必须明确标注这是假数据，
       // 否则用户会以为看到的就是磁盘上的真实文件。
+      // 内容按 mockSegments 拼出来，和逐段列表是同一份数据。
       return {
         exists: true,
         content:
-          '<!-- 浏览器预览模式：以下是你 ~/.agents/AGENTS.md 的占位内容，不是真实文件。 -->\n' +
-          '<!-- 要看真实内容请运行 tauri dev 或直接打开 exe。 -->\n\n' +
-          '# 全局工作方法\n\n' +
-          '（此处显示假数据，真实内容由 Rust 后端从磁盘读取）\n',
+          '<!-- 浏览器预览模式：以下是假数据，不是真实文件。 -->\n' +
+          '<!-- 要看真实内容请运行 tauri dev 或直接打开 exe。 -->\n' +
+          mockSegments.map((s) => `${mockSegmentLine(s)}\n${s.body}`).join(''),
       };
 
     case 'save_doc':
@@ -725,8 +788,57 @@ export async function handle(command: string, args?: Record<string, unknown>): P
     case 'create_doc':
       return ok('已创建母版文件');
 
-    case 'list_agent_docs':
+    case 'list_agent_docs': {
+      // 段计数按 mockSegments 现算，与逐段列表保持一致（改完范围后自动跟上）
+      for (const d of agentDocs) {
+        d.segmentsTotal = mockSegments.length;
+        const inc = mockSegments.filter((s) =>
+          s.agents ? s.agents.includes(d.agent) : s.exclude ? !s.exclude.includes(d.agent) : true,
+        );
+        d.segmentsIncluded = inc.length;
+        d.segmentsExcluded = mockSegments
+          .filter((s) => !inc.includes(s))
+          .map((s) => (s.id ? `id=${s.id}` : `第 ${s.line} 行起`));
+      }
       return agentDocs;
+    }
+
+    case 'list_doc_segments':
+      return mockSegments;
+
+    case 'update_doc_segments': {
+      const edits = (args?.edits ?? []) as SegmentEdit[];
+      if (edits.length === 0) return { ok: false, exitCode: 1, output: '没有要改的段' };
+      for (const e of edits) {
+        const s = mockSegments[e.index];
+        if (!s) return { ok: false, exitCode: 1, output: `第 ${e.index + 1} 段不存在` };
+        if (e.scopeKind === 'all') {
+          s.agents = null;
+          s.exclude = null;
+        } else if (e.scopeKind === 'allow' || e.scopeKind === 'exclude') {
+          const list = [...new Set(e.scopeAgents.map((x) => x.trim()).filter(Boolean))];
+          if (list.length === 0) {
+            return { ok: false, exitCode: 1, output: '名单不能为空，要么勾几个 agent，要么改成全体可见' };
+          }
+          if (e.scopeKind === 'allow') {
+            s.agents = list;
+            s.exclude = null;
+          } else {
+            s.exclude = list;
+            s.agents = null;
+          }
+        } else if (e.scopeKind !== 'keep') {
+          return { ok: false, exitCode: 1, output: `未知的范围类型 ${e.scopeKind}` };
+        }
+        if (e.body !== null && e.body !== undefined) {
+          const t = e.body.replace(/[\r\n]+$/, '');
+          s.body = t ? `${t}\n` : '';
+        }
+      }
+      // 母版变了：已经有合成文件的 agent 就落后了，预览里标一下
+      for (const d of agentDocs) if (d.composedPath) d.composedStale = true;
+      return ok(`已更新 ${edits.length} 段设置。（假数据，未写真实文件）`);
+    }
 
     case 'read_agent_doc': {
       const agent = String(args?.agent ?? '');

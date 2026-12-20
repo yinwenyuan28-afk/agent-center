@@ -41,6 +41,8 @@ pub fn run_gui() {
             commands::save_doc,
             commands::create_doc,
             commands::list_agent_docs,
+            commands::list_doc_segments,
+            commands::update_doc_segments,
             commands::read_agent_doc,
             commands::save_agent_doc,
             commands::compose_agent_docs,

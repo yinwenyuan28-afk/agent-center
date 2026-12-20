@@ -48,6 +48,45 @@ export interface AgentDoc {
   segmentError: string | null;
 }
 
+/**
+ * 母版按 § 切开的一段：界面上每段是一个独立方框，可以单独编辑。
+ *
+ * index 是段在母版里的顺序（从 0 开始），改段时按它指段——没写 id 的段也有编号。
+ */
+export interface DocSegment {
+  /** 段在母版里的顺序，从 0 开始 */
+  index: number;
+  /** 段 id，没写时为 null */
+  id: string | null;
+  /** 白名单。null 表示全体可见 */
+  agents: string[] | null;
+  /** 黑名单。null 表示没写这一项 */
+  exclude: string[] | null;
+  /** 段正文原文 */
+  body: string;
+  /** 分隔行在母版里的行号，从 1 开始 */
+  line: number;
+  /** 这一段前面有没有 § 分隔行。存量母版第一段前面没有 */
+  hasSeparator: boolean;
+}
+
+/**
+ * 改一段或多段的请求：正文和适用范围分开给，没给的保持原样。
+ *
+ * scopeKind：keep 不动范围（只改正文时用）、all 全体可见、
+ * allow 白名单（只给 scopeAgents 里的）、exclude 黑名单（排除名单里的）。
+ */
+export interface SegmentEdit {
+  /** 改第几段，从 0 开始，与 DocSegment.index 对应 */
+  index: number;
+  /** 新正文，null 表示正文不动 */
+  body: string | null;
+  /** 范围怎么改：keep / all / allow / exclude */
+  scopeKind: string;
+  /** allow / exclude 时的 agent 名单 */
+  scopeAgents: string[];
+}
+
 /** 一个 agent 的指令文件映射及其当前状态。 */
 export interface Mapping {
   /** agent 标识，如 claude / zcode / cursor */

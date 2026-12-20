@@ -261,6 +261,25 @@ pub fn list_agent_docs() -> Result<Vec<crate::types::AgentDoc>, String> {
     Ok(crate::doc::list_agent_docs())
 }
 
+/// 列出母版的 § 段（每段正文、适用范围、行号），供界面逐段展示和编辑。
+///
+/// 纯只读。母版不存在时返回空列表；标签写错时返回带行号的错误说明。
+#[tauri::command]
+pub fn list_doc_segments() -> Result<Vec<crate::types::DocSegment>, String> {
+    crate::doc::list_segments()
+}
+
+/// 修改一段或多段母版指令的正文和/或适用范围（多选批量改范围走这一条）。
+///
+/// 先在内存里改完并验一遍标签，验不过不写任何文件。改完要跑同步
+/// 才会按新的范围重新分发到各 agent。
+#[tauri::command]
+pub fn update_doc_segments(
+    edits: Vec<crate::types::SegmentEdit>,
+) -> Result<RunResult, String> {
+    Ok(crate::doc::update_segments(&edits))
+}
+
 /// 读某个 agent 的专用片段。没有片段时返回 `exists=false`。
 #[tauri::command]
 pub fn read_agent_doc(agent: String) -> Result<crate::doc::DocContent, String> {

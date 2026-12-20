@@ -293,6 +293,49 @@ pub struct AgentDoc {
     pub segment_error: Option<String>,
 }
 
+/// 母版按 § 切开的一段，供界面逐段展示和编辑。
+///
+/// `body` 是段正文原文（含它自己的换行符）；`index` 是它在母版里的
+/// 顺序（从 0 开始），改段时按这个编号指段，不用拿 id 当键——没写 id 的段
+/// 也有编号。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocSegment {
+    /// 段在母版里的顺序，从 0 开始
+    pub index: u32,
+    /// 段 id（分隔行上的 `id=`）。没写就是 None
+    pub id: Option<String>,
+    /// 白名单（`agents=`）。None 表示没写这一项，即全体可见
+    pub agents: Option<Vec<String>>,
+    /// 黑名单（`exclude=`）。None 表示没写这一项
+    pub exclude: Option<Vec<String>>,
+    /// 段正文原文
+    pub body: String,
+    /// 分隔行（首段是它的第一行）在母版里的行号，从 1 开始
+    pub line: u32,
+    /// 这一段前面有没有 § 分隔行。存量母版的第一段前面没有
+    pub has_separator: bool,
+}
+
+/// 改一段或多段的请求：正文和适用范围分开给，没给的保持原样。
+///
+/// 一次可以带多条（界面多选后批量改）。`scope_kind` 四个值：
+/// `keep` 不动范围（只改正文时用）、`all` 全体可见、
+/// `allow` 白名单（只给 `scope_agents` 里的）、`exclude` 黑名单（排除名单里的）。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentEdit {
+    /// 改第几段，从 0 开始，与 [`DocSegment::index`] 对应
+    pub index: u32,
+    /// 新正文。None 表示正文不动
+    pub body: Option<String>,
+    /// 范围怎么改：keep / all / allow / exclude
+    pub scope_kind: String,
+    /// allow / exclude 时的 agent 名单
+    #[serde(default)]
+    pub scope_agents: Vec<String>,
+}
+
 /// 一条处置执行结果。界面把它逐条显示在 dialog 下方。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

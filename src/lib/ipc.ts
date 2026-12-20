@@ -18,6 +18,7 @@ import type {
   CredentialOverview,
   CursorByokPlan,
   CursorByokState,
+  DocSegment,
   GitStatus,
   ManagedSkill,
   Mapping,
@@ -39,6 +40,7 @@ import type {
   PromptUsageReport,
   ProviderView,
   RunResult,
+  SegmentEdit,
   Skill,
   SkillMappingView,
   UsageReport,
@@ -132,6 +134,18 @@ export const saveAgentDoc = (agent: string, content: string) =>
  */
 export const composeAgentDocs = (dryRun = false) =>
   call<RunResult>('compose_agent_docs', { dryRun });
+
+/** 列出母版的全部 § 段（正文、适用范围、行号）。纯只读。 */
+export const listDocSegments = () => call<DocSegment[]>('list_doc_segments');
+
+/**
+ * 修改一段或多段母版指令的正文和/或适用范围。
+ *
+ * 界面单条编辑传一条、多选批量改范围传多条（正文不改时 body 为 null）。
+ * 后端先验标签再写盘，验不过不写任何文件。
+ */
+export const updateDocSegments = (edits: SegmentEdit[]) =>
+  call<RunResult>('update_doc_segments', { edits });
 
 // ---- skills ----
 
