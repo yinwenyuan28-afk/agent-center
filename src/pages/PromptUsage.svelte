@@ -16,7 +16,7 @@
    * token 数是估算（公式见报告页首的 method），用来横向对比谁胖，不对账。
    */
   import { onMount } from 'svelte';
-  import { ChevronDown, RefreshCw, Radar, GripVertical } from '@lucide/svelte';
+  import { ChevronDown, RefreshCw, Radar } from '@lucide/svelte';
   import { promptMcpProbe, promptUsageReport } from '../lib/ipc';
   import type {
     PromptAgentUsage,
@@ -439,20 +439,34 @@
     {/each}
   </div>
 {:else if report && report.agents.length > 0}
-  <!-- 通用母版总览 -->
-  <div class="mb-4 rounded-[var(--radius-lg)] border border-[var(--color-border)] px-4 py-3">
-    <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-      <span class="text-[13px] font-medium">通用母版 `~/.agents/AGENTS.md`</span>
-      <span class="text-[12px] tabular-nums" title={exact(report.commonTokens)}>
-        约 {fmt(report.commonTokens)} token
-      </span>
-      <span class="text-[11px] text-[var(--color-text-faint)]">
-        {fmtBytes(report.commonBytes)} · {exact(report.commonBytes)} 字节
-      </span>
+  <!-- 通用母版总览：实心底色一条，数字靠右，不用空心大框 -->
+  <div
+    class="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-[var(--radius-lg)] bg-[var(--color-bg-muted)] px-4 py-3"
+  >
+    <div class="min-w-0">
+      <div class="flex flex-wrap items-baseline gap-x-2">
+        <span class="text-[13px] font-medium">通用母版</span>
+        <span class="font-[var(--font-mono)] text-[11px] text-[var(--color-text-faint)]">
+          ~/.agents/AGENTS.md
+        </span>
+      </div>
+      <p class="mt-0.5 text-[12px] text-[var(--color-text-muted)]">
+        所有 agent 都读这份，通常是最大头。
+      </p>
     </div>
-    <p class="mt-1 text-[12px] text-[var(--color-text-muted)]">
-      所有 agent 都读这份，通常是最大头。
-    </p>
+    <span class="flex-1"></span>
+    <div class="shrink-0 text-right">
+      <div
+        class="text-[19px] font-semibold leading-none tabular-nums"
+        title={exact(report.commonTokens)}
+      >
+        约 {fmt(report.commonTokens)}
+        <span class="text-[11px] font-normal text-[var(--color-text-faint)]">token</span>
+      </div>
+      <div class="mt-1 text-[11px] tabular-nums text-[var(--color-text-faint)]">
+        {fmtBytes(report.commonBytes)} · {exact(report.commonBytes)} 字节
+      </div>
+    </div>
   </div>
 
   <div class="flex flex-col gap-3 {draggingAgent ? 'cursor-grabbing select-none' : ''}">
@@ -480,15 +494,11 @@
             : 'cursor-grab'}"
         >
           <span class="flex w-full flex-wrap items-center gap-2">
-            <GripVertical size={14} class="shrink-0 text-[var(--color-text-faint)]" />
             <ChevronDown
               size={15}
               class="shrink-0 text-[var(--color-text-muted)] transition-transform {open ? '' : '-rotate-90'}"
             />
             <span class="text-[14px] font-semibold">{a.label}</span>
-            <span class="font-[var(--font-mono)] text-[11px] text-[var(--color-text-faint)]">
-              {a.agent}
-            </span>
             {#if !a.installed}
               <Badge tone="warn">未安装（预估）</Badge>
             {/if}
@@ -500,9 +510,11 @@
             </span>
           </span>
 
-          <!-- 合计条：文档 / skill / MCP 三段拼成一条，固定短长度不拉满整行 -->
-          <span class="flex items-center gap-2">
-            <span class="relative h-2 w-48 overflow-hidden rounded-full bg-[var(--color-bg-muted)]">
+          <!-- 合计条：文档 / skill / MCP 三段拼成一条，拉满卡头宽度（长度仍按
+               所有 agent 的最大值比例，不同 agent 的条长短可直接对比）；
+               右侧图例说明三段颜色，不必悬停才知道 -->
+          <span class="flex w-full items-center gap-3">
+            <span class="relative h-2 flex-1 overflow-hidden rounded-full bg-[var(--color-bg-muted)]">
               {#if maxTotal > 0}
                 <span
                   class="absolute inset-y-0 left-0 bg-[var(--color-text)] opacity-70"
@@ -522,6 +534,19 @@
                   title={`MCP 配置 ${exact(mcpDisplayTotal(a))}`}
                 ></span>
               {/if}
+            </span>
+            <span
+              class="hidden shrink-0 items-center gap-3 text-[10px] text-[var(--color-text-faint)] sm:flex"
+            >
+              <span class="flex items-center gap-1">
+                <span class="h-2 w-2 rounded-full bg-[var(--color-text)] opacity-70"></span>文档
+              </span>
+              <span class="flex items-center gap-1">
+                <span class="h-2 w-2 rounded-full bg-[var(--color-info)] opacity-80"></span>Skill
+              </span>
+              <span class="flex items-center gap-1">
+                <span class="h-2 w-2 rounded-full bg-[var(--color-warn)] opacity-80"></span>MCP
+              </span>
             </span>
           </span>
 
@@ -558,8 +583,8 @@
               <p class="mb-3 text-[11px] leading-relaxed text-[var(--color-text-muted)]">{a.note}</p>
             {/if}
 
-            <!-- 指令文档：一张卡，和 Skill/MCP 同网格宽 -->
-            <div class="mb-4 grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] items-start gap-2">
+            <!-- 指令文档：一张整行宽的汇总条（只有一张，不要套网格只占一格） -->
+            <div class="mb-4">
               <div class="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]">
                 <button
                   type="button"
@@ -610,7 +635,7 @@
                         {a.docPath}
                       </div>
                     {/if}
-                    <div class="flex flex-col gap-2 text-[11px]">
+                    <div class="grid gap-2 text-[11px] sm:grid-cols-2">
                       <div class="rounded-[var(--radius-sm)] bg-[var(--color-bg-muted)] px-2.5 py-2">
                         <div class="tracking-wide text-[var(--color-text-faint)]">总计</div>
                         <div class="mt-0.5 text-[13px] font-medium tabular-nums" title={exact(a.docTokens)}>
@@ -663,7 +688,7 @@
                 <p class="text-[11px] text-[var(--color-text-faint)]">没有启用的 skill。</p>
               {:else}
                 <!-- 一个 skill 一张小卡片：卡面只放名字、状态和常驻数字，点开看全文 -->
-                <div class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] items-start gap-2">
+                <div class="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] items-start gap-2">
                   {#each a.skills as s (s.name)}
                     {@const skey = `${a.agent}:skill:${s.name}`}
                     {@const cardOpen = openRows.has(skey)}
@@ -769,7 +794,7 @@
                 <p class="text-[11px] text-[var(--color-text-faint)]">没有启用的 MCP server。</p>
               {:else}
                 <!-- 一条 MCP 一张小卡片：卡面只放名字、状态和占用数字，点开看详情 -->
-                <div class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] items-start gap-2">
+                <div class="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] items-start gap-2">
                   {#each a.mcp as m (m.id)}
                     {@const mkey = `${a.agent}:mcp:${m.id}`}
                     {@const cardOpen = openRows.has(mkey)}
