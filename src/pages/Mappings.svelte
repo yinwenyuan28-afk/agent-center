@@ -6,7 +6,7 @@
    * 以及当前是否健康。健康状态靠真后端检测，浏览器预览时走假数据。
    */
   import { onMount } from 'svelte';
-  import { RefreshCw, Plus } from '@lucide/svelte';
+  import { RefreshCw, Plus, X } from '@lucide/svelte';
   import {
     composeAgentDocs,
     createDoc as createDocApi,
@@ -110,10 +110,17 @@
   let segDraftAgents = $state<string[]>([]);
   /** 逐段保存被拒绝时的说明，显示在编辑框下方。 */
   let segError = $state('');
+  /** 编辑对话框里正文输入框的引用，对话框打开时自动把焦点放进去。 */
+  let segTextarea = $state<HTMLTextAreaElement | null>(null);
+  $effect(() => {
+    if (editingSeg !== null) segTextarea?.focus();
+  });
   /** 批量改范围的选择。 */
   let batchKind = $state<ScopeKind>('allow');
   let batchAgents = $state<string[]>([]);
   let batchError = $state('');
+  /** 批量改范围对话框是否打开。选完段只出一个入口按钮，点开才进对话框改。 */
+  let batchOpen = $state(false);
 
   /** 一段的适用范围拆成「(kind，名单)」，全体可见时名单为空。 */
   function scopeOf(seg: DocSegment): { kind: ScopeKind; agents: string[] } {
@@ -255,6 +262,7 @@
   function clearSelection() {
     selectedSegs = [];
     batchError = '';
+    batchOpen = false;
   }
 
   /**
@@ -297,6 +305,7 @@
       }
       selectedSegs = [];
       batchAgents = [];
+      batchOpen = false;
       await refreshAfterSegSave();
     } catch (e) {
       batchError = `应用失败：${e instanceof Error ? e.message : String(e)}`;
@@ -482,6 +491,7 @@
     segError = '';
     selectedSegs = [];
     batchError = '';
+    batchOpen = false;
 
     if (agent === null) {
       await loadDoc();
@@ -665,6 +675,15 @@
     {/if}
   </div>
 {/snippet}
+
+<!-- 按 Esc 关掉编辑对话框（有未保存改动时照常先确认） -->
+<svelte:window
+  onkeydown={(e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return;
+    if (editingSeg !== null) cancelSegEdit();
+    else if (batchOpen) batchOpen = false;
+  }}
+/>
 
 <PageHead title="AGENTS文档映射">
   把这些 agent 各自读取的 AGENTS 文档，统一指向同一份母版。
@@ -877,35 +896,23 @@
       </div>
 
       {#if selectedSegs.length > 0}
+        <!-- 多选后只多一条操作条：点「修改适用范围」再去对话框里选范围、应用 -->
         <div
-          class="mb-3 rounded-[var(--radius-md)] border border-[var(--color-accent)] bg-[var(--color-bg-subtle)] px-3 py-2.5"
+          class="mb-3 flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-accent)] bg-[var(--color-bg-hover)] px-3 py-2"
         >
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="text-[12px] font-medium text-[var(--color-text)]">
-              已选 {selectedSegs.length} 段
-            </span>
-            <span class="text-[11px] text-[var(--color-text-faint)]">
-              正文不变，只把所选各段的适用范围改成下面选的
-            </span>
-            <span class="flex-1"></span>
-            <Button size="sm" variant="primary" onclick={applyBatchScope} disabled={segBusy}>
-              {segBusy ? '应用中…' : '应用到所选'}
-            </Button>
-            <Button size="sm" variant="ghost" onclick={clearSelection} disabled={segBusy}>
-              清空选择
-            </Button>
-          </div>
-          <div class="mt-2">
-            {@render scopePicker(
-              batchKind,
-              batchAgents,
-              (k) => (batchKind = k),
-              (id) => (batchAgents = toggleIn(batchAgents, id)),
-            )}
-          </div>
-          {#if batchError}
-            <div class="mt-1.5 text-[12px] text-[var(--color-danger)]">{batchError}</div>
-          {/if}
+          <span class="text-[12px] font-medium text-[var(--color-text)]">
+            已选 {selectedSegs.length} 段
+          </span>
+          <span class="text-[11px] text-[var(--color-text-faint)]">
+            正文不变，点按钮进对话框一起改它们的适用范围
+          </span>
+          <span class="flex-1"></span>
+          <Button size="sm" variant="primary" onclick={() => (batchOpen = true)} disabled={segBusy}>
+            修改适用范围
+          </Button>
+          <Button size="sm" variant="ghost" onclick={clearSelection} disabled={segBusy}>
+            清空选择
+          </Button>
         </div>
       {/if}
 
@@ -922,26 +929,23 @@
             {@const visibleHere = activeDoc === null || segVisibleTo(seg, activeDoc)}
             <div
               class={cn(
-                'overflow-hidden rounded-[var(--radius-md)] border bg-[var(--color-bg)]',
-                picked ? 'border-[var(--color-accent)]' : 'border-[var(--color-border)]',
+                'overflow-hidden rounded-[var(--radius-md)] border',
+                picked || editingSeg === seg.index
+                  ? 'border-[var(--color-accent)] bg-[var(--color-bg-hover)]'
+                  : 'border-[var(--color-border)] bg-[var(--color-bg-muted)]',
                 activeDoc !== null && !visibleHere ? 'opacity-55' : '',
               )}
             >
-              <div
-                class="flex flex-wrap items-center gap-2 border-b border-[var(--color-border)] px-3 py-2"
-              >
+              <div class="flex flex-wrap items-center gap-2 px-3 pt-2">
                 <input
                   type="checkbox"
                   checked={picked}
                   onchange={() => toggleSelect(seg.index)}
-                  disabled={segBusy || editingSeg === seg.index}
-                  aria-label={`选中 ${segTitle(seg)}`}
+                  disabled={segBusy}
+                  aria-label="选中这段，可多选后一起改适用范围"
                   title="选中这段，可多选后一起改适用范围"
                   class="h-3.5 w-3.5 shrink-0 accent-[var(--color-accent)]"
                 />
-                <span class="font-[var(--font-mono)] text-[12px] font-semibold text-[var(--color-text)]">
-                  {segTitle(seg)}
-                </span>
                 <Badge
                   tone={scope.kind === 'all' ? 'plain' : scope.kind === 'allow' ? 'info' : 'warn'}
                 >
@@ -953,61 +957,22 @@
                   </Badge>
                 {/if}
                 <span class="flex-1"></span>
-                {#if editingSeg !== seg.index}
-                  <Button size="sm" variant="ghost" onclick={() => startSegEdit(seg)} disabled={segBusy}>
-                    编辑
-                  </Button>
-                {/if}
+                <Button size="sm" variant="ghost" onclick={() => startSegEdit(seg)} disabled={segBusy}>
+                  编辑
+                </Button>
               </div>
 
-              {#if editingSeg === seg.index}
-                <div class="p-3">
-                  <textarea
-                    class="h-[140px] w-full resize-y rounded-[var(--radius-sm)] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-2.5 py-2 {docText} text-[var(--color-text)] focus:outline-2 focus:outline-[var(--color-accent)]"
-                    bind:value={segDraftBody}
-                    spellcheck="false"
-                    placeholder="这段指令的正文"
-                  ></textarea>
-                  <div class="mt-2.5">
-                    {@render scopePicker(
-                      segDraftKind,
-                      segDraftAgents,
-                      (k) => (segDraftKind = k),
-                      (id) => (segDraftAgents = toggleIn(segDraftAgents, id)),
-                    )}
-                  </div>
-                  {#if segError}
-                    <div class="mt-2 whitespace-pre-wrap text-[12px] text-[var(--color-danger)]">
-                      {segError}
-                    </div>
-                  {/if}
-                  <div class="mt-2.5 flex flex-wrap items-center gap-2">
-                    <Button size="sm" variant="primary" onclick={saveSegEdit} disabled={segBusy}>
-                      {segBusy ? '保存中…' : '保存这段'}
-                    </Button>
-                    <Button size="sm" variant="ghost" onclick={cancelSegEdit} disabled={segBusy}>
-                      取消
-                    </Button>
-                    <span class="text-[11px] text-[var(--color-text-faint)]">
-                      保存后点上面的「同步全部」才会分发到各 agent
-                    </span>
-                  </div>
-                </div>
-              {:else}
-                <pre
-                  class="m-0 whitespace-pre-wrap break-words px-3 py-2 {docText} text-[var(--color-text)]">{seg.body.replace(/\r?\n$/, '')}</pre>
-              {/if}
+              <pre
+                class="m-0 whitespace-pre-wrap break-words px-3 pb-2.5 pt-1.5 {docText} text-[var(--color-text)]">{seg.body.replace(/\r?\n$/, '')}</pre>
             </div>
           {/each}
 
           {#if activeDoc !== null}
             {#if fragContent}
               <div
-                class="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-info)] bg-[var(--color-bg)]"
+                class="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-info-bg)]"
               >
-                <div
-                  class="flex flex-wrap items-center gap-2 border-b border-[var(--color-border)] px-3 py-2"
-                >
+                <div class="flex flex-wrap items-center gap-2 px-3 pt-2">
                   <span class="text-[12px] font-semibold text-[var(--color-info)]">专用片段</span>
                   <Badge tone="info">仅 {activeAgent?.label}</Badge>
                   {#if activeAgent?.composedStale}
@@ -1021,7 +986,7 @@
                   </span>
                 </div>
                 <pre
-                  class="m-0 whitespace-pre-wrap break-words px-3 py-2 {docText} text-[var(--color-text)]">{fragContent.replace(/\r?\n$/, '')}</pre>
+                  class="m-0 whitespace-pre-wrap break-words px-3 pb-2.5 pt-1.5 {docText} text-[var(--color-text)]">{fragContent.replace(/\r?\n$/, '')}</pre>
               </div>
             {:else}
               <div
@@ -1061,6 +1026,144 @@
       {/if}
     {/if}
   </div>
+
+  <!-- 逐段编辑对话框：点方框上的「编辑」弹出，不改动列表页本身。
+       段的 id 只在这里出现，列表里不占高度。 -->
+  {#if editingSeg !== null}
+    {@const seg = segments.find((s) => s.index === editingSeg)}
+    {#if seg}
+      <div
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        role="presentation"
+        onclick={(e) => {
+          if (e.target === e.currentTarget) cancelSegEdit();
+        }}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="编辑指令"
+          class="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-bg)] shadow-xl"
+        >
+          <div class="flex items-center gap-2 border-b border-[var(--color-border)] px-4 py-3">
+            <span class="text-[14px] font-semibold text-[var(--color-text)]">编辑指令</span>
+            <span class="font-[var(--font-mono)] text-[12px] text-[var(--color-text-faint)]">
+              {segTitle(seg)} · 母版第 {seg.line} 行起
+            </span>
+            <span class="flex-1"></span>
+            <button
+              type="button"
+              aria-label="关闭"
+              onclick={cancelSegEdit}
+              class="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]"
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <div class="overflow-y-auto px-4 py-3">
+            <textarea
+              bind:this={segTextarea}
+              class="h-[240px] w-full resize-y rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 py-2 {docText} text-[var(--color-text)] focus:outline-2 focus:outline-[var(--color-accent)]"
+              bind:value={segDraftBody}
+              spellcheck="false"
+              placeholder="这段指令的正文"
+            ></textarea>
+            <div class="mt-3">
+              {@render scopePicker(
+                segDraftKind,
+                segDraftAgents,
+                (k) => (segDraftKind = k),
+                (id) => (segDraftAgents = toggleIn(segDraftAgents, id)),
+              )}
+            </div>
+            {#if segError}
+              <div class="mt-2 whitespace-pre-wrap text-[12px] text-[var(--color-danger)]">
+                {segError}
+              </div>
+            {/if}
+          </div>
+          <div
+            class="flex flex-wrap items-center gap-2 border-t border-[var(--color-border)] px-4 py-3"
+          >
+            <Button size="sm" variant="primary" onclick={saveSegEdit} disabled={segBusy}>
+              {segBusy ? '保存中…' : '保存'}
+            </Button>
+            <Button size="sm" variant="ghost" onclick={cancelSegEdit} disabled={segBusy}>
+              取消
+            </Button>
+            <span class="text-[11px] text-[var(--color-text-faint)]">
+              保存后点上面的「同步全部」才会分发到各 agent
+            </span>
+          </div>
+        </div>
+      </div>
+    {/if}
+  {/if}
+
+  <!-- 批量改范围对话框：多选后点操作条上的按钮打开，只改范围、正文不动 -->
+  {#if batchOpen && selectedSegs.length > 0}
+    <div
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      role="presentation"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) batchOpen = false;
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="批量修改适用范围"
+        class="flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-bg)] shadow-xl"
+      >
+        <div class="flex items-center gap-2 border-b border-[var(--color-border)] px-4 py-3">
+          <span class="text-[14px] font-semibold text-[var(--color-text)]">批量修改适用范围</span>
+          <Badge tone="info">已选 {selectedSegs.length} 段</Badge>
+          <span class="flex-1"></span>
+          <button
+            type="button"
+            aria-label="关闭"
+            onclick={() => (batchOpen = false)}
+            class="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]"
+          >
+            <X size={15} />
+          </button>
+        </div>
+        <div class="overflow-y-auto px-4 py-3">
+          <div class="mb-3 font-[var(--font-mono)] text-[12px] leading-relaxed text-[var(--color-text-faint)]">
+            {selectedSegs
+              .map((i) => segments.find((s) => s.index === i))
+              .filter((s): s is DocSegment => !!s)
+              .map((s) => segTitle(s))
+              .join('、')}
+          </div>
+          {@render scopePicker(
+            batchKind,
+            batchAgents,
+            (k) => (batchKind = k),
+            (id) => (batchAgents = toggleIn(batchAgents, id)),
+          )}
+          {#if batchError}
+            <div class="mt-2 whitespace-pre-wrap text-[12px] text-[var(--color-danger)]">
+              {batchError}
+            </div>
+          {/if}
+          <div class="mt-2 text-[11px] text-[var(--color-text-faint)]">
+            只改这几段的适用范围，正文不变。
+          </div>
+        </div>
+        <div
+          class="flex flex-wrap items-center gap-2 border-t border-[var(--color-border)] px-4 py-3"
+        >
+          <Button size="sm" variant="primary" onclick={applyBatchScope} disabled={segBusy}>
+            {segBusy ? '应用中…' : '应用到所选'}
+          </Button>
+          <Button size="sm" variant="ghost" onclick={() => (batchOpen = false)} disabled={segBusy}>
+            取消
+          </Button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 {#if loading}
@@ -1093,27 +1196,36 @@
       <tbody>
         {#each mappings as m (m.agent)}
           {@const h = healthLabel(m)}
-          <tr class="border-b border-[var(--color-border)] last:border-0 hover:bg-[var(--color-bg-subtle)]">
-            <td class="whitespace-nowrap px-4 py-2.5">{m.label}</td>
-            <td class="px-4 py-2.5 font-[var(--font-mono)] text-[12px] text-[var(--color-text-muted)]">
+          <!-- 行高统一固定 60px：状态备注只占一行（太长截断，title 可看全文），
+               免得有备注的行比别人高一截 -->
+          <tr
+            class="h-[60px] align-middle border-b border-[var(--color-border)] last:border-0 hover:bg-[var(--color-bg-subtle)]"
+          >
+            <td class="whitespace-nowrap px-4 py-2">{m.label}</td>
+            <td class="px-4 py-2 font-[var(--font-mono)] text-[12px] text-[var(--color-text-muted)]">
               {m.source}
             </td>
-            <td class="px-4 py-2.5 font-[var(--font-mono)] text-[12px] text-[var(--color-text-muted)]">
+            <td class="px-4 py-2 font-[var(--font-mono)] text-[12px] text-[var(--color-text-muted)]">
               {m.target}
             </td>
-            <td class="px-4 py-2.5">
+            <td class="whitespace-nowrap px-4 py-2">
               {kindLabel(m.actual)}
               {#if m.mode !== 'auto' && m.actual && m.mode !== m.actual}
                 <Badge class="ml-1">配置要求 {kindLabel(m.mode)}</Badge>
               {/if}
             </td>
-            <td class="px-4 py-2.5">
+            <td class="max-w-[360px] px-4 py-2">
               <Badge tone={h.tone}>{h.text}</Badge>
               {#if m.note}
-                <div class="mt-0.5 text-[11px] text-[var(--color-text-faint)]">{m.note}</div>
+                <div
+                  class="mt-0.5 truncate text-[11px] leading-tight text-[var(--color-text-faint)]"
+                  title={m.note}
+                >
+                  {m.note}
+                </div>
               {/if}
             </td>
-            <td class="px-4 py-2.5 text-right">
+            <td class="whitespace-nowrap px-4 py-2 text-right">
               <div class="flex items-center justify-end gap-1.5">
                 {#if m.disabled}
                   <Button size="sm" onclick={() => restoreMapping(m)} disabled={busy !== null}>

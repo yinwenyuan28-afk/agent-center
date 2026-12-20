@@ -134,28 +134,46 @@
 
   function setCollapsed(next: boolean) {
     collapsed = next;
+    flyout = null;
     localStorage.setItem(SIDEBAR_KEY, next ? '1' : '0');
   }
 
   /**
-   * 收起状态下点了图标栏上的某一项：先把侧栏展开。
+   * 收起状态下打开的分组小菜单（图标栏旁边弹出的子项列表）。
    *
-   * 点的是叶子就切到那一页；点的是分组就把分组展开，并落到它的第一个子项
-   * （除非当前已经在它的某个子项上）——窄栏里放不下子项，不展开的话这一下等于白点。
+   * `top` 是触发按钮在视口里的上边距，弹窗按它对齐。只记分组 id 和位置，
+   * 子项内容点了的时候现查 pages。
    */
-  function openFromRail(page: PageDef) {
-    setCollapsed(false);
-    const kids = page.children;
-    if (kids) {
-      expanded = new Set([...expanded, page.id]);
-      if (!kids.some((c) => c.id === current)) {
-        current = kids[0].id;
-      }
-    } else {
-      current = page.id;
-    }
+  let flyout = $state<{ id: string; top: number } | null>(null);
+
+  /**
+   * 收起状态下点分组图标：在旁边弹小菜单选子项，侧边栏本身不展开。
+   * 再点一次同一个图标关掉。
+   */
+  function openRailGroup(page: PageDef, ev: MouseEvent) {
+    const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+    flyout = flyout?.id === page.id ? null : { id: page.id, top: r.top };
+  }
+
+  /** 收起状态下点具体页面（叶子）：直接切页，侧边栏保持收起。 */
+  function pickRailLeaf(page: PageDef) {
+    flyout = null;
+    current = page.id;
+  }
+
+  /** 小菜单里点了某个子项：切页并关掉小菜单，侧边栏仍保持收起。 */
+  function pickRailChild(childId: Page) {
+    flyout = null;
+    current = childId;
   }
 </script>
+
+<!-- 按 Esc 关掉收起时弹出的分组小菜单 -->
+<svelte:window
+  onkeydown={(e: KeyboardEvent) => {
+    if (e.key === 'Escape') flyout = null;
+  }}
+/>
 
 <div class="flex h-full flex-col">
   <!-- 自绘标题栏。浏览器预览时组件内部判断 isNative，不渲染 -->
@@ -209,17 +227,21 @@
       {#each pages as page (page.id)}
         {@const Icon = page.icon}
         {#if collapsed}
-          <!-- 收起状态：每个条目一枚图标，名字放在悬停提示里 -->
+          <!-- 收起状态：每个条目一枚图标，名字放在悬停提示里。
+               点叶子直接切页（不展开侧栏）；点分组图标在旁边弹小菜单选子项。 -->
           {@const on = page.id === current || groupActive(page.children)}
+          {@const menuOpen = page.children !== undefined && flyout?.id === page.id}
           <button
             type="button"
             aria-current={on ? 'page' : undefined}
+            aria-haspopup={page.children ? 'menu' : undefined}
+            aria-expanded={page.children ? menuOpen : undefined}
             aria-label={page.label}
             title={page.label}
-            onclick={() => openFromRail(page)}
+            onclick={(e) => (page.children ? openRailGroup(page, e) : pickRailLeaf(page))}
             class={cn(
               'flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] transition-colors',
-              on
+              on || menuOpen
                 ? 'bg-[var(--color-bg-muted)] text-[var(--color-text)]'
                 : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]',
             )}
@@ -229,58 +251,66 @@
         {:else if page.children}
           {@const active = groupActive(page.children)}
           {@const open = expanded.has(page.id)}
-          <!-- 有子项的分组：点这一行只展开/收起，不切页。
-               箭头在左侧，和子项各自的指示符对齐 -->
+          <!-- 有子项的分组：和叶子长同一副样子（图标槽 + 标签，右侧换成展开箭头），
+               点这一行只展开/收起子项，不切页 -->
           <button
             type="button"
             aria-expanded={open}
             onclick={() => toggleGroup(page.id)}
             class={cn(
-              'flex w-full items-center gap-1.5 rounded-[var(--radius-sm)] px-1.5 py-1.5 text-left text-[13px] transition-colors',
+              'flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-1.5 py-1.5 text-left text-[13px] transition-colors',
               active
                 ? 'font-medium text-[var(--color-text)]'
                 : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]',
             )}
           >
-            <!-- 图标槽宽度锁 15px，和叶子节点的图标同宽，文字起点才对得齐 -->
-            <span class="flex w-[15px] shrink-0 items-center justify-center">
+            <span class="flex min-w-0 items-center gap-1.5">
+              <span
+                class="flex w-[15px] shrink-0 items-center justify-center {active
+                  ? 'text-[var(--color-text)]'
+                  : 'text-[var(--color-text-faint)]'}"
+                aria-hidden="true"
+              >
+                <Icon size={15} />
+              </span>
+              <span class="truncate">{page.label}</span>
+            </span>
+            <span class="flex w-[15px] shrink-0 items-center justify-center" aria-hidden="true">
               <ChevronRight
                 size={13}
                 class="text-[var(--color-text-faint)] transition-transform {open ? 'rotate-90' : ''}"
               />
             </span>
-            <span class="whitespace-nowrap">{page.label}</span>
           </button>
 
           {#if open}
-            <!-- 子项区：左边一条竖线引导。
-                 子项是二级页面，不带图标，用圆点占位，宽度同上。
-                 子项用圆角块 + 互相留缝，避免选中态变成一条直角长条、
-                 也避免上下两项的背景粘在一起。缝留 6px，太近会显得挤。 -->
-            <div class="relative flex flex-col gap-1.5">
-              <div class="absolute bottom-1 left-[13px] top-0 w-px bg-[var(--color-border)]"></div>
+            <!-- 子项区：和叶子行同款（图标槽 + 13px 标签），整体右移一格，
+                 让子项图标对齐到分组标签的起点。选中态只落在子项上，
+                 分组行靠文字加粗表示「里面有当前页」。 -->
+            <div class="ml-[21px] flex flex-col gap-1.5">
               {#each page.children as child (child.id)}
                 {@const on = current === child.id}
+                {@const ChildIcon = child.icon}
                 <button
                   type="button"
                   aria-current={on ? 'page' : undefined}
                   onclick={() => (current = child.id)}
                   class={cn(
-                    'ml-[12px] flex items-center gap-1.5 rounded-[var(--radius-sm)] py-1.5 pl-2 pr-2 text-left text-[12.5px] transition-colors',
+                    'flex w-full items-center gap-1.5 rounded-[var(--radius-sm)] px-1.5 py-1.5 text-left text-[13px] transition-colors',
                     on
                       ? 'bg-[var(--color-bg-muted)] font-medium text-[var(--color-text)]'
                       : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]',
                   )}
                 >
                   <span
-                    class="w-[15px] shrink-0 text-center text-[15px] leading-none {on
+                    class="flex w-[15px] shrink-0 items-center justify-center {on
                       ? 'text-[var(--color-text)]'
                       : 'text-[var(--color-text-faint)]'}"
                     aria-hidden="true"
                   >
-                    ·
+                    <ChildIcon size={15} />
                   </span>
-                  <span class="whitespace-nowrap">{child.label}</span>
+                  <span class="truncate">{child.label}</span>
                 </button>
               {/each}
             </div>
@@ -321,6 +351,56 @@
         </div>
       {/if}
     </nav>
+
+    <!-- 收起时的分组小菜单：在图标栏右侧弹出子项，选完切页、侧栏不展开。
+         点外面空白（透明遮罩）或按 Esc 关掉。 -->
+    {#if flyout}
+      {@const group = pages.find((p) => p.id === flyout?.id)}
+      <button
+        type="button"
+        aria-label="关闭菜单"
+        class="fixed inset-0 z-40 cursor-default bg-transparent"
+        onclick={() => (flyout = null)}
+      ></button>
+      {#if group?.children}
+        <div
+          role="menu"
+          aria-label={group.label}
+          class="fixed z-50 w-[176px] rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)] p-1 shadow-xl"
+          style={`left: 60px; top: ${flyout.top}px`}
+        >
+          {#each group.children as child (child.id)}
+            {@const ChildIcon = child.icon}
+            {@const on = current === child.id}
+            <button
+              type="button"
+              role="menuitem"
+              aria-current={on ? 'page' : undefined}
+              onclick={() => pickRailChild(child.id)}
+              class={cn(
+                'flex w-full items-center gap-1.5 rounded-[var(--radius-sm)] px-1.5 py-1.5 text-left text-[13px] transition-colors',
+                on
+                  ? 'bg-[var(--color-bg-muted)] font-medium text-[var(--color-text)]'
+                  : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]',
+              )}
+            >
+              <span
+                class="flex w-[15px] shrink-0 items-center justify-center {on
+                  ? 'text-[var(--color-text)]'
+                  : 'text-[var(--color-text-faint)]'}"
+                aria-hidden="true"
+              >
+                <ChildIcon size={15} />
+              </span>
+              <span class="truncate">{child.label}</span>
+              {#if on}
+                <span class="ml-auto text-[11px] text-[var(--color-text-faint)]">✓</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    {/if}
 
     <!-- 内容区 -->
     <main class="min-w-0 flex-1 overflow-y-auto px-8 py-7">
