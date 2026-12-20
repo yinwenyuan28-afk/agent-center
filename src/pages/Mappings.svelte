@@ -51,15 +51,41 @@
   let fragDraft = $state('');
   let fragEditing = $state(false);
   let fragBusy = $state(false);
+  /** 最近一次保存被拒绝时的说明（多半是母版 § 标签写错），显示在输入框正下方。 */
+  let fragError = $state('');
 
-  /** 当前片段是否有未保存改动。 */
-  const fragDirty = $derived(fragEditing && fragDraft !== fragContent);
+  /**
+   * 当前片段是否有未保存改动。
+   *
+   * 通用母版的已保存内容存在 docContent 里（不是 fragContent），
+   * 比对时得按当前选的是哪一个取，否则编辑通用母版时永远算「有改动」。
+   */
+  const fragDirty = $derived(
+    fragEditing && fragDraft !== (activeDoc === null ? docContent : fragContent),
+  );
 
   /** 有专用内容的 agent 数量，用于选项卡上的计数。 */
   const withSpecific = $derived(agentDocs.filter((d) => d.specificExists).length);
 
   /** 合成文件落后于片段内容的 agent 数量。 */
   const staleCount = $derived(agentDocs.filter((d) => d.composedStale).length);
+
+  /** 母版 § 标签的错误说明。每个 agent 带的是同一条，取第一条就够。 */
+  const segmentError = $derived(agentDocs.find((d) => d.segmentError)?.segmentError ?? null);
+
+  /** 母版的 § 段总数。每个 agent 记录里都一样，取第一条。 */
+  const segmentsTotal = $derived(agentDocs[0]?.segmentsTotal ?? 0);
+
+  /** 不需要合成、直接读母版原文的 agent 数；其余的都是按段过滤后再读。 */
+  const directReaders = $derived(
+    agentDocs.filter((d) => !d.specificExists && d.composedPath === null).length,
+  );
+
+  /**
+   * 文档正文的字号和字重，查看和编辑共用同一套：
+   * 否则点「编辑」时文字会突然变大变小。
+   */
+  const docText = 'font-[var(--font-mono)] text-[14px] font-semibold leading-relaxed';
 
   /** 当前选中的 agent 记录。null 表示在看通用母版。 */
   const activeAgent = $derived(
@@ -226,6 +252,7 @@
     activeDoc = agent;
     fragEditing = false;
     fragDraft = '';
+    fragError = '';
 
     if (agent === null) {
       await loadDoc();
@@ -245,12 +272,14 @@
   function startFragEdit() {
     fragDraft = activeDoc === null ? docContent : fragContent;
     fragEditing = true;
+    fragError = '';
   }
 
   function cancelFragEdit() {
     if (fragDirty && !confirm('放弃未保存的改动？')) return;
     fragEditing = false;
     fragDraft = '';
+    fragError = '';
   }
 
   /**
@@ -258,19 +287,29 @@
    *
    * 通用母版和专用片段的保存走不同命令，但成功后的动作一样：
    * 重新拉片段状态（合成会变成"待更新"），再刷新映射健康度。
+   *
+   * 后端拒绝保存时（母版 § 标签写错）停在编辑状态，草稿原样留着，
+   * 并把原因显示在输入框正下方。
    */
   async function saveFrag() {
     fragBusy = true;
+    fragError = '';
     try {
       if (activeDoc === null) {
         const r = await saveDocApi(fragDraft);
         log = r.output;
-        if (!r.ok) return;
+        if (!r.ok) {
+          fragError = r.output;
+          return;
+        }
         docContent = fragDraft;
       } else {
         const r = await saveAgentDoc(activeDoc, fragDraft);
         log = r.output;
-        if (!r.ok) return;
+        if (!r.ok) {
+          fragError = r.output;
+          return;
+        }
         fragContent = fragDraft;
       }
       fragEditing = false;
@@ -293,7 +332,7 @@
     if (
       !confirm(
         `取消 ${agent} 的专用片段？\n\n片段文件会被删（旧版先备份到 ~/.agents/backup/），` +
-          `${agent} 之后只读通用母版。下次同步时会自动改回链接通用母版。`,
+          `${agent} 之后只剩通用部分（母版里它看得到的段）。下次同步时会自动改接。`,
       )
     ) {
       return;
@@ -306,6 +345,7 @@
         fragContent = '';
         fragEditing = false;
         fragDraft = '';
+        fragError = '';
         await loadAgentDocs();
         await load();
       }
@@ -410,9 +450,13 @@
               ? 'bg-[var(--color-info-bg)] text-[var(--color-info)] hover:brightness-95'
               : 'bg-[var(--color-bg-muted)] text-[var(--color-text-muted)] hover:bg-[var(--color-bg-hover)]',
         )}
-        title={d.specificExists
-          ? `${d.label} 读「通用 + 专用」，合成后 ${d.bytes} 字节`
-          : `${d.label} 只读通用母版，点此添加专用补充`}
+        title={
+          d.specificExists
+            ? `${d.label} 读「通用 + 专用」，合成后 ${d.bytes} 字节`
+            : d.segmentsExcluded.length > 0
+              ? `${d.label} 读母版的 ${d.segmentsIncluded}/${d.segmentsTotal} 段，看不到 ${d.segmentsExcluded.join('、')}；点此添加专用补充`
+              : `${d.label} 读整份通用母版，点此添加专用补充`
+        }
         onclick={() => switchDoc(d.agent)}
       >
         {d.label}
@@ -430,8 +474,18 @@
   </div>
 
   <div class="p-4">
+    <!-- 标签写错：最要紧的一条，放在最前面。这时不修母版，生成和同步都做不了 -->
+    {#if segmentError}
+      <div
+        class="mb-3 rounded-[var(--radius-md)] border border-[var(--color-danger)] bg-[var(--color-danger-bg)] px-3 py-2 text-[12px] text-[var(--color-danger)]"
+      >
+        母版的 § 标签有错，生成和同步都会整次中止。到「通用」里点「编辑」改掉它：
+        <span class="whitespace-pre-wrap">{segmentError}</span>
+      </div>
+    {/if}
+
     <!-- 顶部提示：有合成文件落后时统一给一个动作 -->
-    {#if staleCount > 0}
+    {#if staleCount > 0 && !segmentError}
       <div
         class="mb-3 flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-warn)] bg-[var(--color-warn-bg)] px-3 py-2"
       >
@@ -447,13 +501,18 @@
 
     {#if fragEditing}
       <textarea
-        class="h-[320px] w-full resize-y rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 py-2 font-[var(--font-mono)] text-[12px] leading-relaxed text-[var(--color-text)] focus:border-transparent focus:outline-2 focus:outline-[var(--color-accent)]"
+        class="h-[360px] w-full resize-y rounded-[var(--radius-md)] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 py-2 {docText} text-[var(--color-text)] focus:border-transparent focus:outline-2 focus:outline-[var(--color-accent)]"
         bind:value={fragDraft}
         spellcheck="false"
         placeholder={activeDoc === null
           ? '所有 agent 共用的规则写这里'
           : `只给 ${activeAgent?.label ?? ''} 的补充内容。留空保存等于取消专用。`}
       ></textarea>
+      {#if fragError}
+        <div class="mt-1.5 whitespace-pre-wrap text-[12px] text-[var(--color-danger)]">
+          {fragError}
+        </div>
+      {/if}
       {#if fragDirty}
         <div class="mt-1.5 text-[11px] text-[var(--color-warn)]">有未保存的改动</div>
       {/if}
@@ -485,17 +544,32 @@
         <div class="py-6 text-center text-[13px] text-[var(--color-danger)]">{docError}</div>
       {:else}
         <pre
-          class="m-0 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words font-[var(--font-mono)] text-[12px] leading-relaxed text-[var(--color-text-muted)]">{docContent}</pre>
+          class="m-0 max-h-[360px] overflow-y-auto whitespace-pre-wrap break-words {docText} text-[var(--color-text-muted)]">{docContent}</pre>
         <div class="mt-2 text-[11px] text-[var(--color-text-faint)]">
           {docContent.split('\n').length} 行 · {new Blob([docContent]).size} 字节 ·
-          {agentDocs.filter((d) => !d.specificExists).length} 个 agent 直接读这份
+          {segmentsTotal} 段 ·
+          {directReaders} 个 agent 直接读这份{agentDocs.length - directReaders > 0
+            ? `，${agentDocs.length - directReaders} 个按段过滤后再读`
+            : ''}
+        </div>
+        <!-- 标签怎么写：不写这条，用户得翻文档才知道分隔行上能带东西 -->
+        <div class="mt-1 text-[11px] leading-relaxed text-[var(--color-text-faint)]">
+          分段用单独一行的 §。要限定某段给谁看，在那一行 § 后面接着写
+          <span class="font-[var(--font-mono)]">id=名字</span>、
+          <span class="font-[var(--font-mono)]">agents=a,b</span>（只给它们看）或
+          <span class="font-[var(--font-mono)]">exclude=a,b</span>（不给它们看），几项之间用空格分开。
         </div>
       {/if}
     {:else}
       <!-- 某个 agent 的专用片段 -->
       {#if !fragContent}
         <div class="py-6 text-center text-[13px] text-[var(--color-text-faint)]">
-          {activeAgent?.label} 目前没有专用内容，只读通用母版。
+          {activeAgent?.label} 没有专用片段，读的是母版里它看得到的内容
+          {#if activeAgent?.segmentsExcluded.length}
+            （{activeAgent.segmentsIncluded}/{activeAgent.segmentsTotal} 段，看不到
+            {activeAgent.segmentsExcluded.join('、')}）
+          {/if}
+          。
           <div class="mt-3">
             <Button size="sm" variant="primary" onclick={startFragEdit}>
               <Plus size={13} />
@@ -505,10 +579,14 @@
         </div>
       {:else}
         <pre
-          class="m-0 max-h-[320px] overflow-y-auto whitespace-pre-wrap break-words font-[var(--font-mono)] text-[12px] leading-relaxed text-[var(--color-text-muted)]">{fragContent}</pre>
+          class="m-0 max-h-[360px] overflow-y-auto whitespace-pre-wrap break-words {docText} text-[var(--color-text-muted)]">{fragContent}</pre>
         <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--color-text-faint)]">
           <span>
-            合成后 {activeAgent?.bytes ?? 0} 字节 · {activeAgent?.label} 读「通用 + 专用」
+            {activeAgent?.label} 读母版的 {activeAgent?.segmentsIncluded}/{activeAgent?.segmentsTotal} 段
+            + 专用片段{activeAgent?.segmentsExcluded.length
+              ? `，看不到 ${activeAgent.segmentsExcluded.join('、')}`
+              : ''}
+            · 共 {activeAgent?.bytes ?? 0} 字节
           </span>
           <span class="font-[var(--font-mono)]">
             落点 {activeAgent?.target}

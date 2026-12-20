@@ -4,6 +4,9 @@
    *
    * 视觉向 ChatGPT 靠：侧栏用略深的底色，选中项是圆角高亮块而不是左侧竖条。
    * 导航不用路由库，一个 $state 记当前页面就够——四个页面、无深层链接需求。
+   *
+   * 侧栏可以收成一条只剩图标的窄栏：每个条目在展开和收起时用的是同一个图标，
+   * 收起后靠悬停提示看名字。收没收起记在 localStorage 里，下次打开保持原样。
    */
   import Mappings from './pages/Mappings.svelte';
   import Skills from './pages/Skills.svelte';
@@ -16,7 +19,21 @@
   import Settings from './pages/Settings.svelte';
   import TitleBar from './lib/components/TitleBar.svelte';
   import Splash from './lib/components/Splash.svelte';
-  import { ChevronRight } from '@lucide/svelte';
+  import type { LucideIcon } from '@lucide/svelte';
+  import {
+    ChartColumn,
+    ChevronRight,
+    Download,
+    FileText,
+    Gauge,
+    GitBranch,
+    Network,
+    PanelLeftClose,
+    PanelLeftOpen,
+    Plug,
+    Puzzle,
+    Settings as SettingsIcon,
+  } from '@lucide/svelte';
   import { isNative } from './lib/ipc';
   import { cn } from './lib/utils';
 
@@ -32,38 +49,48 @@
     | 'settings'
     | 'git';
 
+  /** 侧栏条目的公共部分。图标在展开和收起两种状态下都要显示，所以放在这一层。 */
+  type NavItem = {
+    id: Page;
+    label: string;
+    icon: LucideIcon;
+  };
+
+  type PageDef = NavItem & {
+    /** 右侧的小字备注，只在这项是叶子时显示 */
+    hint: string;
+    /** 有它就是可展开的二级菜单 */
+    children?: NavItem[];
+  };
+
   /**
    * 侧栏条目。带 `children` 的是可展开的二级菜单。
    *
    * Provider 拆成两页而不是页内切换：两件事的分工本来就不一样
    * （管池子 vs 管分配），放进侧栏比藏在页面里更容易发现。
    */
-  const pages: {
-    id: Page;
-    label: string;
-    hint: string;
-    children?: { id: Page; label: string }[];
-  }[] = [
-    { id: 'mappings', label: 'AGENTS文档映射', hint: 'AGENTS.md' },
-    { id: 'skills', label: 'Skills', hint: '中心库' },
-    { id: 'store', label: 'Skills 安装与更新', hint: '第三方' },
+  const pages: PageDef[] = [
+    { id: 'mappings', label: 'AGENTS文档映射', hint: 'AGENTS.md', icon: FileText },
+    { id: 'skills', label: 'Skills', hint: '中心库', icon: Puzzle },
+    { id: 'store', label: 'Skills 安装与更新', hint: '第三方', icon: Download },
     // Provider 一项两页：管池子、管分配
     {
       id: 'providers',
       label: 'Provider',
       hint: '',
+      icon: Plug,
       children: [
-        { id: 'providers', label: 'provider 管理' },
-        { id: 'providers-enable', label: '启用 provider' },
+        { id: 'providers', label: 'provider 管理', icon: Plug },
+        { id: 'providers-enable', label: '启用 provider', icon: Plug },
       ],
     },
-    { id: 'mcp', label: 'MCP', hint: '池 + 分配' },
+    { id: 'mcp', label: 'MCP', hint: '池 + 分配', icon: Network },
     // 系统提示词占用：冷启动时注入了多少，各 agent 横向对比
-    { id: 'prompt-usage', label: '系统提示词占用分析', hint: '冷启动' },
+    { id: 'prompt-usage', label: '系统提示词占用分析', hint: '冷启动', icon: Gauge },
     // 用量统计：读各 agent 自己写的会话文件，默认不读
-    { id: 'usage', label: 'Token 用量', hint: '按需读取' },
-    { id: 'git', label: 'Git', hint: '版本管理' },
-    { id: 'settings', label: '设置', hint: '' },
+    { id: 'usage', label: 'Token 用量', hint: '按需读取', icon: ChartColumn },
+    { id: 'git', label: 'Git', hint: '版本管理', icon: GitBranch },
+    { id: 'settings', label: '设置', hint: '', icon: SettingsIcon },
   ];
 
   let current = $state<Page>('mappings');
@@ -77,8 +104,14 @@
   /** 哪些分组是展开的。Provider 默认展开，因为它是常用入口。 */
   let expanded = $state<Set<string>>(new Set(['providers']));
 
+  /** 侧栏收起状态在 localStorage 里的键。 */
+  const SIDEBAR_KEY = 'agentcenter.sidebarCollapsed';
+
+  /** 侧边栏是否收起。收起后只剩一条图标栏。 */
+  let collapsed = $state(localStorage.getItem(SIDEBAR_KEY) === '1');
+
   /** 某个分组下有没有子项被选中（决定父项是否高亮）。 */
-  function groupActive(children: { id: Page }[] | undefined): boolean {
+  function groupActive(children: NavItem[] | undefined): boolean {
     return !!children?.some((c) => c.id === current);
   }
 
@@ -98,6 +131,30 @@
     }
     expanded = next;
   }
+
+  function setCollapsed(next: boolean) {
+    collapsed = next;
+    localStorage.setItem(SIDEBAR_KEY, next ? '1' : '0');
+  }
+
+  /**
+   * 收起状态下点了图标栏上的某一项：先把侧栏展开。
+   *
+   * 点的是叶子就切到那一页；点的是分组就把分组展开，并落到它的第一个子项
+   * （除非当前已经在它的某个子项上）——窄栏里放不下子项，不展开的话这一下等于白点。
+   */
+  function openFromRail(page: PageDef) {
+    setCollapsed(false);
+    const kids = page.children;
+    if (kids) {
+      expanded = new Set([...expanded, page.id]);
+      if (!kids.some((c) => c.id === current)) {
+        current = kids[0].id;
+      }
+    } else {
+      current = page.id;
+    }
+  }
 </script>
 
 <div class="flex h-full flex-col">
@@ -105,35 +162,77 @@
   <TitleBar />
 
   <div class="flex min-h-0 flex-1">
-    <!-- 侧栏 -->
+    <!-- 侧栏。收起时宽度从 224px 缩到 52px，内容区自动占满让出来的宽度 -->
     <nav
-      class="flex w-[224px] shrink-0 flex-col gap-1.5 overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-3"
+      aria-label="主导航"
+      class={cn(
+        'flex shrink-0 flex-col gap-1.5 overflow-x-hidden overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-bg-subtle)] transition-[width,padding] duration-150',
+        collapsed ? 'w-[52px] p-2' : 'w-[224px] p-3',
+      )}
     >
-      <!-- 标题栏里已经有 agentcenter 了，这里不再重复，
-           只在浏览器预览时保留一个标识 -->
-      {#if !isNative}
-        <div class="px-2 pb-3 pt-1">
-          <div class="text-[15px] font-semibold tracking-tight text-[var(--color-text)]">
-            agentcenter
+      <!-- 顶行：标识靠左（浏览器预览时才有），「收起 / 展开」按钮靠右；
+           收起时这一行只剩按钮，居中 -->
+      <div class={cn('flex items-center pb-2', collapsed ? 'justify-center' : '')}>
+        {#if !collapsed}
+          <!-- 标题栏里已经有 agentcenter 了，原生模式下这里不再重复，
+               只在浏览器预览时保留一个标识 -->
+          <div class="min-w-0 flex-1 px-2">
+            {#if !isNative}
+              <div class="text-[15px] font-semibold tracking-tight text-[var(--color-text)]">
+                agentcenter
+              </div>
+              <div
+                class="mt-1 inline-flex items-center rounded-[var(--radius-sm)] bg-[var(--color-warn-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-warn)]"
+                title="当前是浏览器预览，所有数据都是假的。要看真实数据请运行 exe"
+              >
+                假数据预览
+              </div>
+            {/if}
           </div>
-          <div
-            class="mt-1 inline-flex items-center rounded-[var(--radius-sm)] bg-[var(--color-warn-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-warn)]"
-            title="当前是浏览器预览，所有数据都是假的。要看真实数据请运行 exe"
-          >
-            假数据预览
-          </div>
-        </div>
-      {:else}
-        <div class="pb-2"></div>
-      {/if}
+        {/if}
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
+          title={collapsed ? '展开侧边栏' : '收起侧边栏'}
+          onclick={() => setCollapsed(!collapsed)}
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-muted)] transition-colors hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]"
+        >
+          {#if collapsed}
+            <PanelLeftOpen size={15} />
+          {:else}
+            <PanelLeftClose size={15} />
+          {/if}
+        </button>
+      </div>
 
       {#each pages as page (page.id)}
-        {#if page.children}
+        {@const Icon = page.icon}
+        {#if collapsed}
+          <!-- 收起状态：每个条目一枚图标，名字放在悬停提示里 -->
+          {@const on = page.id === current || groupActive(page.children)}
+          <button
+            type="button"
+            aria-current={on ? 'page' : undefined}
+            aria-label={page.label}
+            title={page.label}
+            onclick={() => openFromRail(page)}
+            class={cn(
+              'flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] transition-colors',
+              on
+                ? 'bg-[var(--color-bg-muted)] text-[var(--color-text)]'
+                : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]',
+            )}
+          >
+            <Icon size={16} />
+          </button>
+        {:else if page.children}
           {@const active = groupActive(page.children)}
           {@const open = expanded.has(page.id)}
           <!-- 有子项的分组：点这一行只展开/收起，不切页。
                箭头在左侧，和子项各自的指示符对齐 -->
           <button
+            type="button"
             aria-expanded={open}
             onclick={() => toggleGroup(page.id)}
             class={cn(
@@ -143,8 +242,8 @@
                 : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text)]',
             )}
           >
-            <!-- 图标宽度锁 13px，和叶子节点的圆点同宽，文字起点才对得齐 -->
-            <span class="flex w-[13px] shrink-0 items-center justify-center">
+            <!-- 图标槽宽度锁 15px，和叶子节点的图标同宽，文字起点才对得齐 -->
+            <span class="flex w-[15px] shrink-0 items-center justify-center">
               <ChevronRight
                 size={13}
                 class="text-[var(--color-text-faint)] transition-transform {open ? 'rotate-90' : ''}"
@@ -155,8 +254,7 @@
 
           {#if open}
             <!-- 子项区：左边一条竖线引导。
-                 图标按「是不是叶子」定，不看选中状态：
-                 这里的子项都是叶子，所以一律圆点。
+                 子项是二级页面，不带图标，用圆点占位，宽度同上。
                  子项用圆角块 + 互相留缝，避免选中态变成一条直角长条、
                  也避免上下两项的背景粘在一起。缝留 6px，太近会显得挤。 -->
             <div class="relative flex flex-col gap-1.5">
@@ -164,6 +262,7 @@
               {#each page.children as child (child.id)}
                 {@const on = current === child.id}
                 <button
+                  type="button"
                   aria-current={on ? 'page' : undefined}
                   onclick={() => (current = child.id)}
                   class={cn(
@@ -174,7 +273,7 @@
                   )}
                 >
                   <span
-                    class="w-[13px] shrink-0 text-center text-[15px] leading-none {on
+                    class="w-[15px] shrink-0 text-center text-[15px] leading-none {on
                       ? 'text-[var(--color-text)]'
                       : 'text-[var(--color-text-faint)]'}"
                     aria-hidden="true"
@@ -187,9 +286,10 @@
             </div>
           {/if}
         {:else}
-          <!-- 顶级叶子节点：也带圆点，和上面的分组箭头占同样宽度，
+          <!-- 顶级叶子节点：图标和上面的分组箭头占同样宽度，
                文字起点才能对齐 -->
           <button
+            type="button"
             aria-current={current === page.id ? 'page' : undefined}
             onclick={() => (current = page.id)}
             class={cn(
@@ -201,12 +301,12 @@
           >
             <span class="flex min-w-0 items-center gap-1.5">
               <span
-                class="w-[13px] shrink-0 text-center text-[15px] leading-none {current === page.id
+                class="flex w-[15px] shrink-0 items-center justify-center {current === page.id
                   ? 'text-[var(--color-text)]'
                   : 'text-[var(--color-text-faint)]'}"
                 aria-hidden="true"
               >
-                ·
+                <Icon size={15} />
               </span>
               <span class="truncate">{page.label}</span>
             </span>
@@ -215,9 +315,11 @@
         {/if}
       {/each}
 
-      <div class="mt-auto px-2 pt-4 text-[10px] leading-relaxed text-[var(--color-text-faint)]">
-        ~/.agents 为中心库
-      </div>
+      {#if !collapsed}
+        <div class="mt-auto px-2 pt-4 text-[10px] leading-relaxed text-[var(--color-text-faint)]">
+          ~/.agents 为中心库
+        </div>
+      {/if}
     </nav>
 
     <!-- 内容区 -->
