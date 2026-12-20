@@ -76,9 +76,12 @@ provider 可注入 = 13 个（`agents::provider_capable()`）。MCP 可注入 = 
 其它 agent 的指令文件是**链接或副本**：
 
 - 有专用片段的 agent → 指向 `composed/<agent>.md`
-- 没有专用片段的 agent → 仍直接指向 `AGENTS.md`
+- 母版带 § 段标签的 agent → 指向 `composed/<agent>.md`（按段过滤后的产物）
+- 两者都没有的 agent → 仍直接指向 `AGENTS.md`
 
-后一条是刻意设计的：升级工具不会改动任何已有链接，只有真的写了专用内容才多一层合成。合成内容 = 通用 + 空行 + 专用。
+后一条是刻意设计的：升级工具不会改动任何已有链接，只有真的写了专用内容、或者母版开始用 § 标签，才多一层合成。合成内容 = 通用 + 空行 + 专用。
+
+§ 段标签写在母版的 § 分隔行上：`§ id=名字`、`§ id=名字 agents=a,b`（白名单）、`§ id=名字 exclude=a,b`（黑名单），都不写 = 全体可见，`agents` 与 `exclude` 不能同时写，和 skill 的使用范围一致。`sync` 时按 agent 过滤、剥掉标签再合成；母版出现过任何标签后，所有 agent 都走合成产物。`doc list`（`AgentDoc.segmentsTotal` / `segmentsIncluded` / `segmentsExcluded`）报每个 agent 看得到几段、被排除的段名。
 
 `link.rs` 的降级链：
 
@@ -99,6 +102,7 @@ Windows 上建符号链接需要管理员权限或开启开发者模式，所以
 
 - **合成产物必须原地 `fs::write`，不能用临时文件 + rename**。硬链接场景下 rename 会产生新 inode，agent 侧仍指向旧 inode，改了读不到。
 - **`sync` 先 `compose_all` 再 `sync_one`**，因为后者开头就检查源文件存在。GUI 和 CLI 两条路径都要遵守。
+- **标签写错时整次不写**。合成在写盘前先给每个 agent 算一遍（`compose_all` 两步走），母版 § 标签有错（语法、重复 id、不认识的 agent）时整次中止、`doc write` 也拒绝保存，`status` / `doc list` 把带行号的错误报出来。
 
 ### 3.2 每个 agent 的指令文件路径
 

@@ -165,7 +165,7 @@ agentcenter doc path                 # 母版 AGENTS.md 在哪、在不在
 agentcenter doc read                 # 输出通用母版内容
 agentcenter doc write --file x.md    # 覆盖写入（空内容会被拒）
 agentcenter doc create --file x.md   # 只在不存在时创建
-agentcenter doc list                 # 每个 agent 有无专用片段、合成是否最新
+agentcenter doc list                 # 每个 agent 的专用片段、合成状态、母版 § 段看到几段
 agentcenter doc specific cursor      # 打印 cursor 的专用片段
 agentcenter doc specific cursor --file c.md   # 写入/覆盖 cursor 的专用片段
 agentcenter doc specific cursor --clear       # 取消 cursor 的专用片段
@@ -535,6 +535,25 @@ Windows 上建符号链接需要管理员权限或开发者模式；批量建 ju
 这条规则换来的是零迁移：升级这个工具不会改动任何一个已建好的链接。只有你确实给某个 agent 写了专用内容，它才会从「链接通用母版」变成「链接合成文件」。
 
 合成就是「通用 + 空行 + 专用」，不做标题包装 —— 片段里的标题层级由你控制，工具加标题会和它打架。
+
+### 母版内部按 § 段分发
+
+母版用单独一行的 `§` 分段，分隔行上可以标这一段给谁看：
+
+```
+§ id=git-commit
+git 提交默认精确范围……
+§ id=deepseek-mcp-codex agents=codex
+Use DeepSeek MCP ……
+§ id=frontend-skills exclude=cursor
+做前端时……
+```
+
+- `id=` 是段名，供报错和 `doc list` 指段用
+- `agents=a,b` 是白名单，只有名单里的 agent 看得到；`exclude=a,b` 是黑名单，名单里的看不到；都不写 = 全体可见。两个不能同时写，和 skill 的使用范围是同一条规则
+- 同步时按 agent 把看得到的段拼成合成文件，标签全部剥掉，agent 读到的是干净的 `§`；产物开头不留分隔行
+
+母版里只要出现过标签，所有 agent 都改读合成产物（哪怕某段对谁都可见，也得有人把标签剥掉）；一个标签都没有的母版仍按上面的老规矩走。标签写错 —— 键名不对、`agents` 和 `exclude` 同时写、不认识的 agent 名、`id` 重复 —— 时界面和 `doc write` 会拒绝保存，`sync` 和合成则整次中止、一个文件都不写。`doc list` 和界面文档页会报每个 agent 看到几段、看不到哪几段（按 `id` 点名）。
 
 **合成文件必须原地写，不能用「写临时文件再改名」。**
 
